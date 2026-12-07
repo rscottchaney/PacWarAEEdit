@@ -213,12 +213,17 @@ SKILL_NAMES = {"Air": "Air combat", "NavB": "Naval bombing", "NavT": "Naval torp
 # copy (65..76) is normally identical and is kept in step on every write.
 SKILL_OFFSET = 78
 SKILL_MIRROR_OFFSET = 65
-PILOT_FIELDS = [Field("experience", "Experience", 44, "B", True, True, 0, 99)] + [
+# Fatigue has a single copy (no mirror); the game's pilot list shows it as Fatigue.
+_SKILL_FIELD_LIST = [
     Field("skill_" + name.lower(), f"{SKILL_NAMES[name]} ({name})", SKILL_OFFSET + k, "B", True, True, 0, 99)
     for k, name in enumerate(SKILLS)
 ]
-SKILL_FIELDS = [f.name for f in PILOT_FIELDS[1:]]
+PILOT_FIELDS = [Field("experience", "Experience", 44, "B", True, True, 0, 99),
+                Field("fatigue", "Fatigue", 45, "B", True, True, 0, 99)] + _SKILL_FIELD_LIST
+SKILL_FIELDS = [f.name for f in _SKILL_FIELD_LIST]
 BULK_MODES = ("set", "raise", "add")
+# Fatigue is lowered, not raised, so it has its own modes.
+FATIGUE_BULK_MODES = ("set", "lower", "subtract")
 
 LEADER_FIELDS = [
     Field(name.lower(), name, 26 + k, "B", True, True, 0, 99)
@@ -803,6 +808,34 @@ def bulk_edit_pilots(pilots, field_names, mode, amount):
                 values[name] = new
         if values:
             plan.append((pilot, values))
+    for pilot, values in plan:
+        pilot.set_many(values)
+    return len(plan)
+
+
+def bulk_edit_fatigue(pilots, mode, amount):
+    """Apply one fatigue change to every pilot; return how many pilots changed.
+
+    mode "set" writes amount, "lower" caps fatigue at amount (never raises) and "subtract" removes amount,
+    flooring at 0. All new values are checked before anything is written.
+    """
+    if mode not in FATIGUE_BULK_MODES:
+        raise ValueError(f"unknown fatigue edit mode {mode!r}")
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        raise ValueError("Amount must be an integer")
+    if not 0 <= amount <= 99:
+        raise ValueError("Amount must be between 0 and 99")
+    plan = []
+    for pilot in pilots:
+        current = pilot.get("fatigue")
+        if mode == "set":
+            new = amount
+        elif mode == "lower":
+            new = min(current, amount)
+        else:
+            new = max(current - amount, 0)
+        if new != current:
+            plan.append((pilot, {"fatigue": new}))
     for pilot, values in plan:
         pilot.set_many(values)
     return len(plan)

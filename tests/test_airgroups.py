@@ -158,6 +158,69 @@ class AirGroupTests(unittest.TestCase):
         changed = {i % size for i in range(len(after)) if after[i] != before[i]}
         self.assertEqual(changed, set(range(65, 77)) | set(range(78, 90)))
 
+    def test_pilot_fatigue_field(self):
+        # Soryu-3: 40 Kurihara R. has fatigue 9, 43 Kojima U. (not active) has 11.
+        by_id = {p.id: p for p in self.pilots[492]}
+        size = airgroups.PILOT_RECORD_SIZE
+        raw = self.sf[0x16].data
+        self.assertEqual(raw[40 * size + 45], 9)
+        self.assertEqual(by_id[40].get("fatigue"), 9)
+        self.assertEqual(by_id[43].get("fatigue"), 11)
+        self.assertNotIn("fatigue", airgroups.SKILL_FIELDS)
+        by_id[40].set("fatigue", 4)
+        other = self.roundtrip()
+        # Single copy: only byte 45 changes, no skill mirror.
+        self.assertEqual(self.changed(other, 0x16, size, 40), {45})
+        self.assertEqual({x.id: x for x in airgroups.pilots_by_group(other)[492]}[40].get("fatigue"), 4)
+        for bad in (100, -1):
+            with self.assertRaises(ValueError, msg=bad):
+                by_id[40].set("fatigue", bad)
+        self.assertEqual(by_id[40].get("fatigue"), 4)
+
+    def test_bulk_fatigue_modes(self):
+        by_id = {p.id: p for p in self.pilots[492]}
+        pilots = [by_id[17], by_id[40], by_id[43]]  # fatigue 3, 9, 11
+        values = lambda: [p.get("fatigue") for p in pilots]
+        # Lower never raises.
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "lower", 5), 2)
+        self.assertEqual(values(), [3, 5, 5])
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "lower", 99), 0)
+        self.assertEqual(values(), [3, 5, 5])
+        # Subtract floors at 0.
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "subtract", 4), 3)
+        self.assertEqual(values(), [0, 1, 1])
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "subtract", 0), 0)
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "set", 20), 3)
+        self.assertEqual(values(), [20, 20, 20])
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "set", 20), 0)
+        self.assertEqual(airgroups.bulk_edit_fatigue(pilots, "set", 0), 3)
+
+    def test_bulk_fatigue_invalid_leaves_data_unchanged(self):
+        pilots = self.pilots[492]
+        before = bytes(self.sf[0x16].data)
+        for mode, amount in [("bogus", 5), ("raise", 5), ("add", 5), ("set", 100), ("set", -1), ("lower", 100),
+                             ("subtract", -1), ("set", True), ("set", "5"), ("set", 5.0)]:
+            with self.assertRaises(ValueError, msg=f"{mode} {amount!r}"):
+                airgroups.bulk_edit_fatigue(pilots, mode, amount)
+        self.assertEqual(bytes(self.sf[0x16].data), before)
+
+    def test_bulk_edit_leaves_fatigue_alone(self):
+        pilots = self.pilots[492]
+        fatigue = [p.get("fatigue") for p in pilots]
+        airgroups.bulk_edit_pilots(pilots, airgroups.SKILL_FIELDS + ["experience"], "set", 77)
+        self.assertEqual([p.get("fatigue") for p in pilots], fatigue)
+        with self.assertRaises(ValueError):
+            airgroups.bulk_edit_pilots(pilots, ["fatigue"], "bogus", 5)
+
+    def test_bulk_fatigue_roundtrip(self):
+        pilots = self.pilots[492]
+        airgroups.bulk_edit_fatigue(pilots, "lower", 2)
+        other = self.roundtrip()
+        got = {p.id: p.get("fatigue") for p in airgroups.pilots_by_group(other)[492]}
+        self.assertEqual(max(got.values()), 2)
+        self.assertEqual(got[40], 2)
+        self.assertEqual(got[1], 0)
+
     def test_bulk_edit_invalid_leaves_data_unchanged(self):
         pilots = self.pilots[4205]
         before = bytes(self.sf[0x16].data)
