@@ -923,6 +923,56 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertTrue(app.load(SAVE_015))
         self.assertEqual(app.units_edited, set())
 
+    def test_land_unit_commander_box(self):
+        from unittest import mock
+        from witpae import airgroups
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        box = app.unit_leader
+        self.assertTrue(box.button.instate(["disabled"]))  # nothing selected
+        self.assertEqual(box.name.get(), "(none)")
+        app.unit_tree.selection_set("5639")
+        self.root.update()
+        self.assertEqual(box.name.get(), "Ward S.")
+        self.assertEqual([box.vars[f.name].get() for f in airgroups.LEADER_FIELDS],
+                         ["56", "42", "7", "30", "47", "51", "37"])
+        self.assertTrue(box.button.instate(["!disabled"]))
+        box.vars["leadership"].set("77")
+        app.apply_unit_leader()
+        self.assertEqual(airgroups.get_leader(app.save, 7424).get("leadership"), 77)
+        self.assertIn(5639, app.units_edited)
+        self.assertTrue(app.dirty)
+        self.assertEqual(app.unit_tree.item("5639", "tags"), ("edited",))
+        self.assertEqual(app.ldr_rows[7424].leadership, 77)
+        self.assertIn(7424, app.ldr_edited)
+        self.assertEqual(app.ldr_tree.set("7424", "leadership"), "77")
+        self.root.update()
+        self.assertEqual(box.vars["leadership"].get(), "77")
+        # Land 47, Aggression 37: rear area; crossing 40 on Aggression makes it a combat unit.
+        self.assertEqual(box.suited_text.get(), "rear area unit")
+        box.vars["aggression"].set("45")
+        app.apply_unit_leader()
+        self.assertEqual(box.suited_text.get(), "combat unit")
+        # A refused value changes nothing.
+        box.vars["leadership"].set("200")
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+            app.apply_unit_leader()
+        self.assertTrue(err.called)
+        self.assertEqual(airgroups.get_leader(app.save, 7424).get("leadership"), 77)
+        # An HQ with a leader gets no Suited for text (the rule is not known for HQs).
+        app.unit_search_var.set("")
+        app.unit_tree.selection_set("2")
+        self.root.update()
+        self.assertEqual(app.unit_leader.name.get(), "Sugiyama, Hajime")
+        self.assertEqual(box.suited_text.get(), "")
+        # A unit with no leader.
+        app.unit_tree.selection_set("116")
+        self.root.update()
+        self.assertEqual(box.name.get(), "(none)")
+        self.assertTrue(box.button.instate(["disabled"]))
+        self.assertTrue(all(e.instate(["disabled"]) for e in box.entries))
+
     def test_fill_land_unit_to_toe(self):
         import witpae_editor
         app = witpae_editor.EditorApp(self.root)

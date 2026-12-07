@@ -52,6 +52,15 @@ class LabelTests(unittest.TestCase):
             self.assertIn(branch, leaders.BRANCHES + ("All",), name)
 
 
+class GroundSuitabilityTests(unittest.TestCase):
+    def test_rows_from_the_game_screen(self):
+        for land, aggression, expected in (
+                (29, 48, "rear area"), (59, 36, "rear area"), (52, 40, "rear area"), (58, 41, "combat"),
+                (42, 67, "combat"), (50, 54, "combat"), (51, 51, "assault"), (59, 52, "assault"),
+                (40, 51, "rear area")):
+            self.assertEqual(leaders.ground_suitability(land, aggression), expected, (land, aggression))
+
+
 @unittest.skipUnless(os.path.exists(SAVE_015), "sample save missing")
 class LeaderTests(unittest.TestCase):
     def setUp(self):

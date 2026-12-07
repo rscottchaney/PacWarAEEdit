@@ -53,7 +53,7 @@ DELAY_OFFSET = 44
 POLITICAL_OFFSET = 48
 TYPE_CODE_OFFSET = 49
 SHIP_LEADER_OFFSET = 32
-LOCATION_LEADER_OFFSET = 128
+LOCATION_LEADER_OFFSET = landunits.LEADER_OFFSET
 
 RANKS = ("WO 2LT 1LT CPT MAJ LTC COL MGEN LGEN GEN PO2 PO1 CPO WO ENS LTJG LT LCDR CDR CPT RADM VADM ADM "
          "ENS LTJG LT LCDR CDR CPT RADM VADM ADM FO 2LT LT CPT MAJ LTC COL BGEN MGEN LGEN GEN "
@@ -84,6 +84,18 @@ LeaderRow = namedtuple(
     "id name side nation_id nation rank_code rank branch type_code type "
     "leadership inspiration naval air land admin aggression political delay "
     "kind unit_id unit extra commands")
+
+
+def ground_suitability(land, aggression):
+    """What the game's Choose Commander screen says a leader is best qualified to command, for a land unit.
+
+    Land and Aggression are each banded low (<= 40), medium (41-50) or high (>= 51); the lower band decides:
+    low is a rear area unit, medium a combat unit, high an assault unit. Derived from 93 rows of the game
+    screen for non-HQ land units (the manuals do not document it); medium Land with low Aggression was then
+    confirmed in game (Ward S., Land 47, Aggression 37: rear area). HQ commanders get different categories in
+    game and that rule is not known."""
+    band = min(0 if r <= 40 else 1 if r <= 50 else 2 for r in (land, aggression))
+    return ("rear area", "combat", "assault")[band]
 
 
 def rank_label(code):

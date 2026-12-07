@@ -11,6 +11,7 @@ import math
 import os
 import struct
 import sys
+from types import SimpleNamespace
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -1047,8 +1048,6 @@ class EditorApp:
         self.group_current = None
         self.pilot_current = None
         self.pilot_vars = {}
-        self.leader_vars = {}
-        self.leader_current = None
         self.ldr_rows = {}
         self.ldr_assign = {}
         self.ldr_edited = set()
@@ -2284,7 +2283,12 @@ class EditorApp:
         lower = ttk.Frame(left)
         lower.pack(side="bottom", fill="x", pady=(6, 0))
         self._build_pilots(lower)
-        self._build_leader(lower)
+        self.group_leader = self._build_leader(lower)
+        self.group_leader.box.pack(side="top", fill="x", pady=(6, 0))
+        # The tests and the Leaders tab address the Air Groups commander box through these.
+        self.leader_name, self.leader_rank = self.group_leader.name, self.group_leader.rank
+        self.leader_vars, self.leader_entries = self.group_leader.vars, self.group_leader.entries
+        self.leader_button = self.group_leader.button
 
         self.group_tree = ttk.Treeview(left, columns=[c[0] for c in GROUP_COLUMNS], show="headings",
                                        selectmode="browse", height=8)
@@ -2496,27 +2500,36 @@ class EditorApp:
         ttk.Button(edit, text="Apply pilot", command=self.apply_pilot).grid(
             row=k // per_row, column=2 * (k % per_row), columnspan=2, sticky="w", pady=1)
 
-    def _build_leader(self, parent):
+    def _build_leader(self, parent, apply_command=None, pady=1, suited=None):
+        """A Commander box (name, rank, the seven ratings and an Apply button), not yet placed in its parent.
+
+        Shared by the Air Groups and Land Units tabs; the holder keeps the box's widgets and variables and the
+        Leader record on show (current). suited, if given, adds a read-only Suited for row and is a callable
+        saying whether the rule applies to what is selected."""
         box = ttk.LabelFrame(parent, text="Commander", padding=4)
-        box.pack(side="top", fill="x", pady=(6, 0))
-        self.leader_name = tk.StringVar(value="(none)")
-        ttk.Label(box, textvariable=self.leader_name).grid(row=0, column=0, columnspan=2, sticky="w", pady=1)
-        self.leader_rank = tk.StringVar()
-        ttk.Label(box, text="Rank").grid(row=0, column=2, sticky="w", padx=(0, 2), pady=1)
-        ttk.Label(box, textvariable=self.leader_rank).grid(row=0, column=3, sticky="w", pady=1)
+        holder = SimpleNamespace(box=box, name=tk.StringVar(value="(none)"), rank=tk.StringVar(), vars={},
+                                 entries=[], button=None, current=None, suited=suited,
+                                 suited_text=tk.StringVar())
+        ttk.Label(box, textvariable=holder.name).grid(row=0, column=0, columnspan=2, sticky="w", pady=pady)
+        ttk.Label(box, text="Rank").grid(row=0, column=2, sticky="w", padx=(0, 2), pady=pady)
+        ttk.Label(box, textvariable=holder.rank).grid(row=0, column=3, sticky="w", pady=pady)
         # Same four-per-row grid as the pilot editor, below the name row.
         per_row = 4
-        self.leader_entries = []
         for k, f in enumerate(airgroups.LEADER_FIELDS):
             row, col = divmod(k, per_row)
-            ttk.Label(box, text=f.label).grid(row=row + 1, column=2 * col, sticky="w", padx=(0, 2), pady=1)
-            self.leader_vars[f.name] = tk.StringVar()
-            entry = ttk.Entry(box, textvariable=self.leader_vars[f.name], width=4)
-            entry.grid(row=row + 1, column=2 * col + 1, sticky="w", padx=(0, 12), pady=1)
-            self.leader_entries.append(entry)
+            ttk.Label(box, text=f.label).grid(row=row + 1, column=2 * col, sticky="w", padx=(0, 2), pady=pady)
+            holder.vars[f.name] = tk.StringVar()
+            entry = ttk.Entry(box, textvariable=holder.vars[f.name], width=4)
+            entry.grid(row=row + 1, column=2 * col + 1, sticky="w", padx=(0, 12), pady=pady)
+            holder.entries.append(entry)
         k = len(airgroups.LEADER_FIELDS)
-        self.leader_button = ttk.Button(box, text="Apply commander", command=self.apply_leader)
-        self.leader_button.grid(row=k // per_row + 1, column=2 * (k % per_row), columnspan=2, sticky="w", pady=1)
+        holder.button = ttk.Button(box, text="Apply commander", command=apply_command or self.apply_leader)
+        holder.button.grid(row=k // per_row + 1, column=2 * (k % per_row), columnspan=2, sticky="w", pady=pady)
+        if suited:
+            ttk.Label(box, text="Suited for").grid(row=k // per_row + 2, column=0, columnspan=2, sticky="w", pady=pady)
+            ttk.Label(box, textvariable=holder.suited_text).grid(
+                row=k // per_row + 2, column=2, columnspan=6, sticky="w", pady=pady)
+        return holder
 
     def _build_units_tab(self):
         tab = self.units_tab = ttk.Frame(self.notebook, padding=4)
@@ -2631,6 +2644,10 @@ class EditorApp:
         row += 1
         self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note = self._build_move_row(
             right, row, self.move_unit)
+        self.unit_leader = self._build_leader(
+            right, self.apply_unit_leader, pady=0,
+            suited=lambda: self.unit_current is not None and self.units[self.unit_current].type != "HQ")
+        self.unit_leader.box.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
     def _build_leaders_tab(self):
         tab = self.leaders_tab = ttk.Frame(self.notebook, padding=4)
@@ -2860,7 +2877,8 @@ class EditorApp:
         self.groups_edited.clear()
         self.group_current = None
         self.pilot_current = None
-        self.leader_current = None
+        self.group_leader.current = None
+        self.unit_leader.current = None
         try:
             self.pools = {p.nation_id: p for p in pilotpool.list_pools(save)}
         except SaveFormatError:
@@ -3992,7 +4010,7 @@ class EditorApp:
             self._show_planes(None)
             self._show_schedule(None)
             self.show_pilots(None)
-            self.show_leader(None)
+            self.show_leader(self.group_leader, None)
             return
         self.group_title.set(f"{g.name} (#{g.id})")
         for f in airgroups.GROUP_FIELDS:
@@ -4014,7 +4032,7 @@ class EditorApp:
         self._show_planes(g)
         self._show_schedule(g)
         self.show_pilots(g)
-        self.show_leader(leader)
+        self.show_leader(self.group_leader, leader)
 
     def _show_schedule(self, g):
         entries = g.size_schedule() if g is not None else [None] * airgroups.SCHEDULE_COUNT
@@ -4312,31 +4330,59 @@ class EditorApp:
         self.refresh_group_list()
         self.show_pilots(self.groups[self.group_current])
 
-    def show_leader(self, leader):
-        self.leader_current = leader
+    def show_leader(self, holder, leader):
+        holder.current = leader
         state = "!disabled" if leader else "disabled"
-        for widget in self.leader_entries + [self.leader_button]:
+        for widget in holder.entries + [holder.button]:
             widget.state([state])
-        self.leader_name.set(leader.name if leader else "(none)")
-        self.leader_rank.set(f"{leaders.rank_label(leader.rank_code)} ({leader.rank_code})" if leader else "")
+        holder.name.set(leader.name if leader else "(none)")
+        holder.rank.set(f"{leaders.rank_label(leader.rank_code)} ({leader.rank_code})" if leader else "")
         for f in airgroups.LEADER_FIELDS:
-            self.leader_vars[f.name].set(str(leader.get(f.name)) if leader else "")
+            holder.vars[f.name].set(str(leader.get(f.name)) if leader else "")
+        # Land and Aggression are editable, so the text is rebuilt from the record on every show.
+        if leader and holder.suited and holder.suited():
+            holder.suited_text.set(
+                leaders.ground_suitability(leader.get("land"), leader.get("aggression")) + " unit")
+        else:
+            holder.suited_text.set("")
 
-    def apply_leader(self):
-        leader = self.leader_current
-        if leader is None or self.group_current is None:
+    def _apply_leader(self, holder, mark_edited):
+        """Write the box's ratings to the shown leader; mark_edited() flags the owning unit and refreshes its list."""
+        leader = holder.current
+        if leader is None:
             return
-        values = self._read_entries(leader, airgroups.LEADER_FIELDS, self.leader_vars)
+        values = self._read_entries(leader, airgroups.LEADER_FIELDS, holder.vars)
         if values is None:
             return
         before = {n: leader.get(n) for n in values}
         leader.set_many(values)
-        if before != values:
-            self.groups_edited.add(self.group_current)
+        changed = before != values
+        if changed:
             self.dirty = True
             self._leader_changed(leader.id)
-        self.refresh_group_list()
-        self.show_leader(leader)
+        mark_edited(changed)
+        self.show_leader(holder, leader)
+
+    def apply_leader(self):
+        if self.group_current is None:
+            return
+
+        def edited(changed):
+            if changed:
+                self.groups_edited.add(self.group_current)
+            self.refresh_group_list()
+        self._apply_leader(self.group_leader, edited)
+
+    def apply_unit_leader(self):
+        if self.unit_current is None:
+            return
+        unit_id = self.unit_current
+
+        def edited(changed):
+            if changed:
+                self.units_edited.add(unit_id)
+            self.refresh_unit_list()
+        self._apply_leader(self.unit_leader, edited)
 
     # ---- pilot pool ----------------------------------------------------
 
@@ -4443,6 +4489,7 @@ class EditorApp:
             self._show_move(None, self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note)
             self.show_unit_equipment(None)
             self._show_add_equipment(None)
+            self.show_leader(self.unit_leader, None)
             return
         self.unit_title.set(f"{u.display_name} (#{u.id}, {u.type}, class {u.class_id}, {u.side})")
         for f in landunits.FIELDS:
@@ -4457,6 +4504,7 @@ class EditorApp:
         self._show_move(u, self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note)
         self.show_unit_equipment(u)
         self._show_add_equipment(u)
+        self.show_leader(self.unit_leader, airgroups.get_leader(self.save, u.leader_id))
 
     def move_unit(self):
         if self.unit_current is None:
@@ -4792,8 +4840,9 @@ class EditorApp:
                 if kind == leaders.KIND_AIR_GROUP:
                     self.groups_edited.add(group_id)
             self.refresh_group_list()
-            if self.leader_current is not None and self.leader_current.id == leader.id:
-                self.show_leader(self.leader_current)
+            for holder in (self.group_leader, self.unit_leader):
+                if holder.current is not None and holder.current.id == leader.id:
+                    self.show_leader(holder, holder.current)
         self.show_ldr(self.ldr_rows[leader.id])
 
     def jump_to_ldr_unit(self):

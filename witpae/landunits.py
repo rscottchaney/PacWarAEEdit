@@ -24,6 +24,7 @@ GUESSED_TYPES = {3: "AA", 8: "ARM"}
 LAND_TYPES = frozenset(TYPES) | frozenset(GUESSED_TYPES)
 
 HQ_OFFSET = 122
+LEADER_OFFSET = 128  # u16 leader id; 0 = none (see leaders.LOCATION_LEADER_OFFSET)
 LOCATION_OFFSET = 86
 TARGET_OFFSET = 102
 # A unit's map icon sits beside its place: left for Allied, right for Japanese (all but
@@ -120,6 +121,10 @@ class LandUnit(Record):
         if suffix is None:
             return f"{name} ({self.category})"
         return f"{name} {suffix}" if suffix else name
+
+    @property
+    def leader_id(self):
+        return struct.unpack_from("<H", self._data, self._offset + LEADER_OFFSET)[0]
 
     @property
     def hq_id(self):
