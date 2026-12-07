@@ -47,6 +47,11 @@ AMMO_OFFSET = 170  # u16
 MOUNT_OFFSET = 210  # u8
 ARMOR_OFFSET = 230  # u16
 WEAPON_FIELDS = {"num": ("Num", 0, 999), "ammo": ("Ammo", 0, 999)}
+# Device record (section 0x1F) offsets for the ratings below, as in shipratings.py.
+DEVICE_TYPE_OFFSET = 26  # u8
+DEVICE_EFFECT_OFFSET = 32  # i16
+AA_DEVICE_TYPES = frozenset({11, 12, 17})  # AA Rocket, Flak, DP Gun
+ASW_DEVICE_TYPE = 20
 
 
 class ShipRecord(Record):
@@ -172,6 +177,33 @@ class ShipRecord(Record):
             "armor": self._u16(ARMOR_OFFSET + 2 * slot),
             "ammo": self._u16(AMMO_OFFSET + 2 * slot),
         }
+
+    def _device_type_effect(self, slot):
+        devices = self._save[DEVICE_SECTION].data
+        start = self._u16(DEVICE_OFFSET + 2 * slot) * DEVICE_RECORD_SIZE
+        if start + DEVICE_RECORD_SIZE > len(devices):
+            return None, 0
+        return devices[start + DEVICE_TYPE_OFFSET], struct.unpack_from("<h", devices, start + DEVICE_EFFECT_OFFSET)[0]
+
+    @property
+    def anti_aircraft(self):
+        """The game's Anti-Aircraft rating: effect x num over the ship's AA Rocket, Flak and DP Gun slots, halved.
+
+        Matches the ship screen for Chicago (282), Sims (140) and Bagley (147 from an odd sum of 295, so the game
+        floors). Damaged mounts are not subtracted (unconfirmed either way).
+        """
+        total = 0
+        for k in self.weapon_slots():
+            dtype, effect = self._device_type_effect(k)
+            if dtype in AA_DEVICE_TYPES:
+                total += effect * self._u16(NUM_OFFSET + 2 * k)
+        return total // 2
+
+    @property
+    def anti_submarine(self):
+        """The game's Anti-Submarine rating: the number of ASW weapons (Sims: 2 Y-guns + 2 DC racks = 4)."""
+        return sum(self._u16(NUM_OFFSET + 2 * k) for k in self.weapon_slots()
+                   if self._device_type_effect(k)[0] == ASW_DEVICE_TYPE)
 
     def list_weapons(self):
         return [(k, self.get_weapon(k)) for k in self.weapon_slots()]

@@ -70,6 +70,8 @@ SHIPREC_COLUMNS = [
     ("nation", "Nation", 60, False, lambda s: s.nation),
     ("side", "Side", 65, False, lambda s: s.side),
     ("location", "Location", 120, False, lambda s: s.location),
+    ("aa", "AA", 45, True, lambda s: s.anti_aircraft),
+    ("asw", "ASW", 45, True, lambda s: s.anti_submarine),
 ]
 SHIPREC_COLUMN_BY_ID = {c[0]: c for c in SHIPREC_COLUMNS}
 

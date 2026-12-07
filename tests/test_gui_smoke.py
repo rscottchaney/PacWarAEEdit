@@ -337,6 +337,8 @@ class GuiSmokeTests(unittest.TestCase):
         tabs = [app.notebook.tab(i, "text") for i in range(app.notebook.index("end"))]
         self.assertEqual(tabs[tabs.index("Ship Classes") + 1], "Ships")
         self.assertEqual(len(app.shiprec_tree.get_children()), 10757)
+        self.assertEqual(app.shiprec_tree.set("3590", "aa"), "140")
+        self.assertEqual(app.shiprec_tree.set("3590", "asw"), "4")
         app.shiprec_side_var.set("Japanese")
         app.refresh_shiprec_list()
         self.assertNotIn("3144", app.shiprec_tree.get_children())
