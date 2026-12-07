@@ -647,6 +647,57 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual((pilots[5041].get("skill_air"), pilots[18570].get("skill_air")), (55, 52))
         self.assertEqual(app.pilot_tree.selection(), ("5041", "18570"))
 
+    def test_air_group_bulk_fatigue_edit(self):
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.group_search_var.set("Soryu-3")
+        app.group_tree.selection_set("492")
+        self.root.update()
+        pilots = {p.id: p for p in app.pilot_index[492]}
+        # Pilot 40 has fatigue 9; pilot 43 (fatigue 11) is not active.
+        self.assertEqual(app.pilot_tree.set("40", "fatigue"), "9")
+        self.assertEqual(app.pilot_tree.heading("fatigue")["text"], "Fat")
+        original = {i: p.get("fatigue") for i, p in pilots.items()}
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+            for bad in ("", "abc", "100", "-1"):
+                app.fatigue_amount_var.set(bad)
+                app.apply_bulk_fatigue()
+        self.assertEqual(err.call_count, 4)
+        self.assertEqual({i: p.get("fatigue") for i, p in pilots.items()}, original)
+        self.assertFalse(app.dirty)
+        # No selection: every active pilot of the group, not the inactive one.
+        app.fatigue_mode_var.set("Lower to at most")
+        app.fatigue_amount_var.set("2")
+        app.apply_bulk_fatigue()
+        self.root.update()
+        for i, p in pilots.items():
+            self.assertEqual(p.get("fatigue"), 11 if i == 43 else min(original[i], 2))
+        self.assertEqual(app.pilot_tree.set("40", "fatigue"), "2")
+        self.assertIn(492, app.groups_edited)
+        self.assertTrue(app.dirty)
+        self.assertIn("Fatigue edit changed", app.status.get())
+        # Selected pilots only.
+        app.pilot_tree.selection_set(("17", "40"))
+        self.root.update()
+        app.fatigue_mode_var.set("Set to")
+        app.fatigue_amount_var.set("30")
+        app.apply_bulk_fatigue()
+        self.root.update()
+        self.assertEqual({i: p.get("fatigue") for i, p in pilots.items() if p.get("fatigue") == 30}.keys(), {17, 40})
+        app.fatigue_mode_var.set("Subtract")
+        app.fatigue_amount_var.set("40")
+        app.apply_bulk_fatigue()
+        self.assertEqual((pilots[17].get("fatigue"), pilots[40].get("fatigue")), (0, 0))
+        # The single-pilot editor shows and writes fatigue.
+        app.pilot_tree.selection_set("17")
+        self.root.update()
+        self.assertEqual(app.pilot_vars["fatigue"].get(), "0")
+        app.pilot_vars["fatigue"].set("12")
+        app.apply_pilot()
+        self.assertEqual(pilots[17].get("fatigue"), 12)
+
     def test_air_group_schedule_and_dates(self):
         from unittest import mock
         from witpae import airgroups

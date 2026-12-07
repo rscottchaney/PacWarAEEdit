@@ -191,8 +191,10 @@ base is within transfer range and has over 20,000 supplies.
 | Formation (7 Squadron, 8 Flight, 9 Section; @28), parent group (@38, detachments), returns-as group (@400) | values verified against game screens; read-only |
 | Pilot status (1 = Active; 2-4 probably killed/wounded/missing, unverified) | read-only; the Pilots list column counts active pilots |
 | Pilot experience | verified in-game, editable |
+| Pilot fatigue (0..99, one byte, no second copy; Fat column and the pilot editor) | values verified against the game's pilot list, edit not yet verified in-game; editable |
 | Pilot 12 skills (Air, NavB, NavT, NavS, Recn, ASW, Tran, GrdB, LowN, LowG, Staf, Defn) | verified in-game, editable; written to both stored copies |
 | Bulk pilot edit (Bulk edit row under the pilot list): experience, all skills or one skill; Set to, Raise to at least (never lowers) or Add (negative lowers, clamped to 0..99); applies to the selected pilots (Ctrl or Shift click), or to every active pilot of the group when none are selected | editable; uses the same writes as the single-pilot editor |
+| Bulk fatigue edit (Fatigue row under the Bulk edit row): Set to, Lower to at most (never raises) or Subtract (floors at 0), amount 0..99; same scope as the bulk edit: the selected pilots, or every active pilot of the group when none are selected | editable; uses the same writes as the single-pilot editor |
 | Commander leadership, inspiration, naval, air, land, admin, aggression | verified in-game, editable |
 | Pilot "Age?" | unverified, read-only |
 | Commander rank (shown as text and code, for example `LTC (37)`; same decoding as the Leaders tab) | read-only |

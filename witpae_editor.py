@@ -2448,7 +2448,8 @@ class EditorApp:
     def _build_pilots(self, parent):
         box = ttk.LabelFrame(parent, text="Pilots", padding=4)
         box.pack(side="top", fill="x")
-        cols = [("id", "ID", 50), ("name", "Name", 100), ("status", "Status", 60), ("experience", "Exp", 35)] + [
+        cols = [("id", "ID", 50), ("name", "Name", 100), ("status", "Status", 60), ("experience", "Exp", 35),
+                ("fatigue", "Fat", 35)] + [
             ("skill_" + n.lower(), n, 38) for n in airgroups.SKILLS]
         self.pilot_tree = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings",
                                        selectmode="extended", height=4)
@@ -2480,8 +2481,19 @@ class EditorApp:
         ttk.Entry(bulk, textvariable=self.bulk_amount_var, width=5).grid(row=2, column=1, sticky="w", pady=1)
         ttk.Button(bulk, text="Apply to pilots", command=self.apply_bulk_pilots).grid(
             row=2, column=2, sticky="w", padx=(4, 0), pady=1)
+        # Fatigue is lowered rather than raised, so it has its own modes and button; the scope is shared.
+        ttk.Label(bulk, text="Fatigue").grid(row=3, column=0, sticky="w", padx=(0, 4), pady=(6, 1))
+        self.fatigue_modes = {"Set to": "set", "Lower to at most": "lower", "Subtract": "subtract"}
+        self.fatigue_mode_var = tk.StringVar(value="Lower to at most")
+        ttk.Combobox(bulk, textvariable=self.fatigue_mode_var, values=list(self.fatigue_modes), state="readonly",
+                     width=16).grid(row=3, column=1, columnspan=2, sticky="w", pady=(6, 1))
+        ttk.Label(bulk, text="Amount").grid(row=4, column=0, sticky="w", padx=(0, 4), pady=1)
+        self.fatigue_amount_var = tk.StringVar()
+        ttk.Entry(bulk, textvariable=self.fatigue_amount_var, width=5).grid(row=4, column=1, sticky="w", pady=1)
+        ttk.Button(bulk, text="Apply fatigue", command=self.apply_bulk_fatigue).grid(
+            row=4, column=2, sticky="w", padx=(4, 0), pady=1)
         self.bulk_scope = tk.StringVar()
-        ttk.Label(bulk, textvariable=self.bulk_scope).grid(row=3, column=0, columnspan=3, sticky="w", pady=1)
+        ttk.Label(bulk, textvariable=self.bulk_scope).grid(row=5, column=0, columnspan=3, sticky="w", pady=1)
         # Four label/entry pairs per row so the full skill names fit.
         per_row = 4
         for k, f in enumerate(airgroups.PILOT_FIELDS):
@@ -4280,7 +4292,8 @@ class EditorApp:
         elif target == "Experience":
             fields = ["experience"]
         else:
-            fields = [next(f.name for f in airgroups.PILOT_FIELDS[1:] if f.label.startswith(target + " ("))]
+            fields = [next(f.name for f in airgroups.PILOT_FIELDS
+                           if f.name in airgroups.SKILL_FIELDS and f.label.startswith(target + " ("))]
         pilots = self._bulk_pilots()
         try:
             changed = airgroups.bulk_edit_pilots(pilots, fields, self.bulk_modes[self.bulk_mode_var.get()], amount)
@@ -4292,6 +4305,29 @@ class EditorApp:
             self.groups_edited.add(self.group_current)
             self.dirty = True
             self.status.set(f"Bulk edit changed {changed} pilot{'s' if changed != 1 else ''} of {g.name} (not yet saved)")
+        self.refresh_group_list()
+        self.show_pilots(g)
+
+    def apply_bulk_fatigue(self):
+        if self.group_current is None:
+            return
+        text = self.fatigue_amount_var.get().strip()
+        try:
+            amount = int(text)
+        except ValueError:
+            messagebox.showerror("Invalid value", f"Amount must be a whole number (got {text!r}).")
+            return
+        try:
+            changed = airgroups.bulk_edit_fatigue(
+                self._bulk_pilots(), self.fatigue_modes[self.fatigue_mode_var.get()], amount)
+        except ValueError as e:
+            messagebox.showerror("Invalid value", str(e))
+            return
+        g = self.groups[self.group_current]
+        if changed:
+            self.groups_edited.add(self.group_current)
+            self.dirty = True
+            self.status.set(f"Fatigue edit changed {changed} pilot{'s' if changed != 1 else ''} of {g.name} (not yet saved)")
         self.refresh_group_list()
         self.show_pilots(g)
 
