@@ -34,6 +34,24 @@ class ShipRecordTests(unittest.TestCase):
     def values(self, ship_id):
         return {n: self.by_id[ship_id].get(n) for n in FIELD_NAMES}
 
+    def test_anti_aircraft_and_submarine_match_game_screens(self):
+        chicago, sims = self.by_id[3193], self.by_id[3590]
+        # Chicago: (5in/25 54 x 8 + 3in/50 13 x 4 + .5in MG 10 x 8) / 2; no ASW weapons ("None" on screen).
+        self.assertEqual((chicago.name, chicago.anti_aircraft, chicago.anti_submarine), ("Chicago", 282, 0))
+        # Sims: (5in/38 55 x 4 + 20mm 15 x 4) / 2; 2 Y-guns + 2 DC racks.
+        self.assertEqual((sims.name, sims.anti_aircraft, sims.anti_submarine), ("Sims", 140, 4))
+
+    def test_anti_aircraft_follows_the_ships_own_num(self):
+        sims = self.by_id[3590]
+        slot = next(k for k, w in sims.list_weapons() if w["name"] == "20mm Oerlikon AA Gun")
+        sims.set_weapon(slot, num=0)  # removes 2 x 15
+        self.assertEqual(sims.anti_aircraft, 125)
+        sims.set_weapon(slot, num=1)  # odd sum 265 rounds down, as Bagley's 295 shows 147 in game
+        self.assertEqual(sims.anti_aircraft, 132)
+        slot = next(k for k, w in sims.list_weapons() if w["name"].startswith("Y-Gun"))
+        sims.set_weapon(slot, num=1)
+        self.assertEqual(sims.anti_submarine, 3)
+
     def test_maryland(self):
         x = self.by_id[MARYLAND]
         self.assertEqual(x.name, "Maryland")
