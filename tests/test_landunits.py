@@ -31,6 +31,15 @@ class LandUnitTests(unittest.TestCase):
         self.assertIn(5639, self.units)
         self.assertIn(5635, self.units)
 
+    def test_leader_id(self):
+        from witpae import airgroups
+        u = self.units[5639]
+        raw = struct.unpack_from("<H", self.sf[SECTION].data, 5639 * RECORD + 128)[0]
+        self.assertEqual((u.leader_id, raw), (7424, 7424))
+        self.assertEqual(airgroups.get_leader(self.sf, u.leader_id).name, "Ward S.")
+        self.assertEqual(self.units[116].leader_id, 0)  # an HQ with no leader
+        self.assertIsNone(airgroups.get_leader(self.sf, 0))
+
     def test_infantry_battalion(self):
         u = self.units[5639]
         self.assertEqual((u.name, u.type, u.side), ("1/153rd Infantry", "INF", "Allied"))
