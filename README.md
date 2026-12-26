@@ -164,8 +164,9 @@ number shown in the game). Select a group to edit it, its pilots (section
 dimmed; "Active only" hides them. Editing a pilot or commander
 highlights the group row. The Side filter uses the group's side byte
 (offset 26), so groups aboard ships or not yet arrived are filtered too.
-The Pilots column counts the group's active pilots; Gap is planes minus active
-pilots (positive: planes without a pilot, negative: spare pilots). Sort by Gap
+The Pilots column counts the group's joined pilots (active and delay 0, the ones
+the game lists); Gap is planes minus joined pilots (positive: planes without a
+pilot, negative: spare pilots). Sort by Gap
 to find the groups shortest of pilots. Base repl is Yes when the group's own
 base passes the manual's first rule for replacement aircraft (section 16.2: an
 airfield of size 1 or more and over 20,000 supplies), No when it does not, and
@@ -190,12 +191,14 @@ base is within transfer range and has over 20,000 supplies.
 | Maximum group size (the bracketed size, u8 @245; the near-copy at @246 is never written) | values verified against game screens, edits not yet verified in-game; editable |
 | Size changes (5 entries: date as `Jul 42` or `Jul 1942`, new size 0..255; YYMM u16 @446 and u8 @456; an entry without a date has size 0; gaps are allowed, as in the game data; own Apply button). Also editable for groups not yet arrived | values verified against game screens, edits not yet verified in-game; editable |
 | Formation (7 Squadron, 8 Flight, 9 Section; @28), parent group (@38, detachments), returns-as group (@400) | values verified against game screens; read-only |
-| Pilot status (1 = Active; 2-4 probably killed/wounded/missing, unverified) | read-only; the Pilots list column counts active pilots |
+| Pilot status (1 = Active, 2 = WIA, 3 = MIA, 4 = KIA, verified in game; the game shows a pilot's status only once he has 4 or more kills, so the editor is the only place to see it for the rest; any other value is shown as "Status n") | read-only; the Pilots list column counts active pilots that have joined (delay 0) |
+| Pilot kills (u16 at 38; Kills column) | read-only; values verified against the game's Leading Pilots list (ten pilots, save 59) |
+| Pilot delay (u16 at 48; Delay column, delayed pilots dimmed but still editable) | read-only. A pilot with a nonzero delay has not joined the group yet and the game's pilot list leaves him out; counts verified on two squadrons (112-114 active pilots in the table, 25 with delay 0, 25 in the game). Seen values 96..1040; the unit (probably days) is unconfirmed |
 | Pilot experience | verified in-game, editable |
-| Pilot fatigue (0..99, one byte, no second copy; Fat column and the pilot editor) | values verified against the game's pilot list, edit not yet verified in-game; editable |
+| Pilot fatigue (0..99, one byte, no second copy; Fat column and the pilot editor) | values verified against the game's pilot list; edit verified in game (bulk edit, kept after a turn); editable |
 | Pilot 12 skills (Air, NavB, NavT, NavS, Recn, ASW, Tran, GrdB, LowN, LowG, Staf, Defn) | verified in-game, editable; written to both stored copies |
-| Bulk pilot edit (Bulk edit row under the pilot list): experience, all skills or one skill; Set to, Raise to at least (never lowers) or Add (negative lowers, clamped to 0..99); applies to the selected pilots (Ctrl or Shift click), or to every active pilot of the group when none are selected | editable; uses the same writes as the single-pilot editor |
-| Bulk fatigue edit (Fatigue row under the Bulk edit row): Set to, Lower to at most (never raises) or Subtract (floors at 0), amount 0..99; same scope as the bulk edit: the selected pilots, or every active pilot of the group when none are selected | editable; uses the same writes as the single-pilot editor |
+| Bulk pilot edit (Bulk edit row under the pilot list): experience, all skills or one skill; Set to, Raise to at least (never lowers) or Add (negative lowers, clamped to 0..99); applies to the selected pilots (Ctrl or Shift click), or to every joined pilot of the group (delay 0) when none are selected | editable; uses the same writes as the single-pilot editor |
+| Bulk fatigue edit (Fatigue row under the Bulk edit row): Set to, Lower to at most (never raises) or Subtract (floors at 0), amount 0..99; same scope as the bulk edit: the selected pilots, or every joined pilot of the group (delay 0) when none are selected | editable, verified in game (kept after a turn); uses the same writes as the single-pilot editor |
 | Commander leadership, inspiration, naval, air, land, admin, aggression | verified in-game, editable |
 | Pilot "Age?" | unverified, read-only |
 | Commander rank (shown as text and code, for example `LTC (37)`; same decoding as the Leaders tab) | read-only |
@@ -401,6 +404,41 @@ the group in the Air Groups tab (the tab's filters are cleared if they hide it).
   units cannot show as overdue. Not yet compared with the game's Ground Withdrawal Schedule screen (hotkey G).
 
 The code is in `witpae/withdrawals.py`.
+
+### Air group rest
+
+The "Air group rest" sub-tab (after Withdrawals) helps rotate tired air groups out of the front. Pick a Side (default
+Allied). The top table always lists the 25 most fatigued groups of that side (no threshold), highest first (ties: more
+planes, then lower id). Columns: ID, Group, Aircraft, Type, Air force, Location, Planes, Pilots, Fatigue, Exp, Train %,
+Rest %, Enemy hexes. Select a group to list replacements below, with Max fatigue (default 10) and Min distance (default 10
+hexes) filters and an Apply button. Double-click a row to open the group in the Air Groups tab.
+
+- Group fatigue and experience are the averages over the group's joined pilots (active, delay 0). Verified: a group
+  with 25 joined pilots gave fatigue 20.16 and experience 46.92, and the game showed "Average Experience: 47, Average
+  Fatigue: 20". Groups with no joined pilots are left out. Only arrived, land based groups take part (not groups
+  aboard ships).
+- Role families are taken from the aircraft type code (u8 at 25): fighters (0 Fighter, 1 Fighter-Bomber, 2 Night
+  Fighter), attack (3 Dive Bomber, 12 Torpedo Bomber), level bombers (4), maritime (9 Patrol, 10 Float Plane, 11 Float
+  Fighter), recon (5), transport (8); any other code is a family of its own. Only codes 0 and 3 are confirmed, the
+  rest are guesses (shown with "?").
+- Enemy hexes is the straight line hex distance from the group's place to the nearest base or town of the other side;
+  it ignores terrain and sea.
+- Standing down means Train % + Rest % of 50 or more (both fields verified). The game's primary mission byte is not
+  mapped, so it is not used.
+- Air force is the nation of the aircraft the group flies (aircraft record nation, u8 at 284; a "?" marks guessed
+  nation codes such as China).
+- Replacements are groups of the same side and role family at another place, with fatigue up to Max fatigue and at
+  least Min distance hexes from the enemy (the rear filter). They are sorted: same air force as the tired group first
+  (marked "(same)"), then nearest to the tired group (Hexes away, the hex distance between the two places), then groups
+  standing down, then the same aircraft type code (marked "(same)"), then lower fatigue, then id. The candidate table
+  also shows Air force, Hexes away and Enemy hexes.
+- Exchange locations swaps the two groups' locations after a confirmation, each as a normal Move (so "Based at" follows
+  as it does there). It is refused for groups aboard ships or not arrived, groups on different sides, groups already
+  at the same place, and destinations that are not on the group's own side. Political points, HQ restrictions and
+  airfield size limits are not checked; the confirmation warns when a level bomber or maritime group goes to a place
+  with a smaller airfield (airfield size, i16 at 426). Exchange verified in game (both groups shown at their new bases).
+
+The code is in `witpae/airrest.py`.
 
 ### Ship class ratings
 

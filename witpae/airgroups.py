@@ -93,9 +93,15 @@ REPLACEMENT_AIRFIELD = 1
 REPLACEMENT_SUPPLY = 20000
 PILOT_GROUP_OFFSET = 32
 PILOT_AGE_OFFSET = 43
-# 1 for active pilots; 2-4 are rarer (a pilot the game counts as killed in action has 2),
-# probably killed/wounded/missing. Only 1 is confirmed as active.
+# 1 active, 2 wounded in action, 3 missing in action, 4 killed in action (all four confirmed in game).
 PILOT_STATUS_OFFSET = 46
+PILOT_STATUS_LABELS = {1: "Active", 2: "WIA", 3: "MIA", 4: "KIA"}
+# u16 delay: a pilot with a nonzero value has not joined the group yet and the game's pilot list leaves him out
+# (verified: two squadrons with 112-114 status-1 pilots show 25 in the game, exactly the delay-0 ones). Seen values
+# run from 96 to 1040; the unit (probably days) is unconfirmed.
+PILOT_DELAY_OFFSET = 48
+# u16 kills, as in the game's Leading Pilots list (verified against ten pilots in save 59).
+PILOT_KILLS_OFFSET = 38
 LEADER_RANK_OFFSET = 25
 
 # fmt is a struct code: B = u8, H = u16.
@@ -741,7 +747,20 @@ class Pilot(Record):
 
     @property
     def status_label(self):
-        return "Active" if self.status == 1 else f"Status {self.status}"
+        return PILOT_STATUS_LABELS.get(self.status, f"Status {self.status}")
+
+    @property
+    def delay(self):
+        return struct.unpack_from("<H", self._data, self._offset + PILOT_DELAY_OFFSET)[0]
+
+    @property
+    def kills(self):
+        return struct.unpack_from("<H", self._data, self._offset + PILOT_KILLS_OFFSET)[0]
+
+    @property
+    def joined(self):
+        """Active and already with the group: the pilots the game lists and counts."""
+        return self.status == 1 and self.delay == 0
 
 
 class Leader(Record):

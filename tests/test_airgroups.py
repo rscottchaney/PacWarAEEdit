@@ -59,10 +59,45 @@ class AirGroupTests(unittest.TestCase):
         self.assertEqual([g.get(n) for n in ("morale", "experience", "altitude", "range")], [48, 43, 14200, 7])
         self.assertEqual((g.leader_id, g.pilot_count), (0, 0))
         self.assertIsNone(airgroups.get_leader(self.sf, g.leader_id))
-        # Velasco I. is still linked to the group but the game shows no pilots: status 2, not active.
+        # Velasco I. is still linked to the group but the game shows no pilots: status 2 (wounded), not active.
         velasco = [p for p in airgroups.pilots_by_group(self.sf)[4156] if p.name == "Velasco I."]
-        self.assertEqual([(p.status, p.status_label) for p in velasco], [(2, "Status 2")])
+        self.assertEqual([(p.status, p.status_label) for p in velasco], [(2, "WIA")])
         # The pilot-count byte can disagree with the pilot table (588 groups in this save).
+
+    def test_pilot_kills(self):
+        import struct
+        self.assertEqual(airgroups.PILOT_KILLS_OFFSET, 38)
+        p = airgroups.pilots_by_group(self.sf)[4156][0]
+        struct.pack_into("<H", p._data, p._offset + 38, 300)  # two bytes: a byte alone could not hold 300
+        self.assertEqual(p.kills, 300)
+
+    def test_pilot_status_labels(self):
+        p = airgroups.pilots_by_group(self.sf)[4156][0]
+        for status, label in ((1, "Active"), (2, "WIA"), (3, "MIA"), (4, "KIA"), (5, "Status 5")):
+            p._data[p._offset + airgroups.PILOT_STATUS_OFFSET] = status
+            self.assertEqual(p.status_label, label)
+
+    def test_pilot_delay_and_joined(self):
+        import struct
+        pilots = self.pilots[4042]  # 91 pilots, 16 with delay 0
+        raw = {p.id: struct.unpack_from("<H", self.sf[airgroups.PILOT_SECTION].data, p.id * 180 + 48)[0]
+               for p in pilots}
+        self.assertEqual({p.id: p.delay for p in pilots}, raw)
+        self.assertEqual(airgroups.PILOT_DELAY_OFFSET, 48)
+        active = [p for p in pilots if p.status == 1]
+        joined = [p for p in pilots if p.joined]
+        self.assertEqual((len(active), len(joined)), (91, 16))
+        self.assertTrue(all(p.delay == 0 and p.status == 1 for p in joined))
+        self.assertTrue(any(p.delay > 0 for p in active))
+        self.assertEqual(sum(1 for p in joined), sum(1 for p in pilots if p.status == 1 and raw[p.id] == 0))
+        # A pilot who is not active is not joined whatever his delay (Velasco I., status 2).
+        velasco = next(p for p in self.pilots[4156] if p.name == "Velasco I.")
+        self.assertEqual((velasco.status, velasco.joined), (2, False))
+        import struct
+        struct.pack_into("<H", velasco._data, velasco._offset + 48, 0)
+        self.assertEqual((velasco.delay, velasco.joined), (0, False))
+        # Read-only: the delay is not an editable field.
+        self.assertNotIn("delay", [f.name for f in airgroups.PILOT_FIELDS])
 
     def test_group_with_pilots_and_leader(self):
         g = self.groups[4205]

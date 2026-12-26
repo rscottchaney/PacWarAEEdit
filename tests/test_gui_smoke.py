@@ -597,7 +597,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.root.update()
         pilots = {p.id: p for p in app.pilot_index[4205]}
         original = {i: p.get("skill_air") for i, p in pilots.items()}
-        self.assertEqual(app.bulk_scope.get(), "all 2 active pilots")
+        self.assertEqual(app.bulk_scope.get(), "all 2 joined pilots")
         # Invalid amounts show an error and change nothing.
         with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
             for bad in ("", "abc", "100"):
@@ -3281,6 +3281,166 @@ class GuiSmokeTests(unittest.TestCase):
             for _ in range(4):
                 app.zoom_map(event, -1)
             self.assertEqual(app.map_scale_var.get(), "12%")
+
+    def test_joined_pilots_in_group_list_and_bulk_edit(self):
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        g = app.groups[4042]  # 91 active pilots, 16 of them joined (delay 0)
+        pilots = app.pilot_index[4042]
+        self.assertEqual(len(pilots), 91)
+        self.assertEqual(g.active_pilots, 16)
+        app.group_search_var.set(g.name)
+        self.root.update()
+        row = dict(zip([c[0] for c in witpae_editor.GROUP_COLUMNS], app.group_tree.item("4042", "values")))
+        self.assertEqual((int(row["pilots"]), int(row["gap"])), (16, g.planes - 16))
+        app.group_tree.selection_set("4042")
+        self.root.update()
+        # The pilot list shows the delay and dims pilots that have not joined.
+        tree = app.pilot_tree
+        self.assertIn("delay", tree["columns"])
+        self.assertEqual(len(tree.get_children()), 91)
+        late = [p for p in pilots if p.delay > 0]
+        joined = [p for p in pilots if p.joined]
+        self.assertEqual(tree.set(str(late[0].id), "delay"), str(late[0].delay))
+        self.assertEqual(tree.set(str(joined[0].id), "kills"), str(joined[0].kills))
+        self.assertIn("pending", tree.item(str(late[0].id), "tags"))
+        self.assertNotIn("pending", tree.item(str(joined[0].id), "tags"))
+        self.assertEqual(app.bulk_scope.get(), "all 16 joined pilots")
+        # Bulk edits with no selection skip the delayed pilots.
+        before = {p.id: (p.get("experience"), p.get("fatigue")) for p in late}
+        app.bulk_field_var.set("Experience")
+        app.bulk_mode_var.set("Set to")
+        app.bulk_amount_var.set("77")
+        app.apply_bulk_pilots()
+        self.assertEqual({p.get("experience") for p in joined}, {77})
+        self.assertEqual({p.id: (p.get("experience"), p.get("fatigue")) for p in late}, before)
+        app.fatigue_mode_var.set("Set to")
+        app.fatigue_amount_var.set("33")
+        app.apply_bulk_fatigue()
+        self.assertEqual({p.get("fatigue") for p in joined}, {33})
+        self.assertEqual({p.id: (p.get("experience"), p.get("fatigue")) for p in late}, before)
+        # A selected delayed pilot is still editable.
+        app.pilot_tree.selection_set(str(late[0].id))
+        self.root.update()
+        self.assertEqual(app.bulk_scope.get(), "1 selected pilot")
+        app.bulk_amount_var.set("60")
+        app.apply_bulk_pilots()
+        self.assertEqual(late[0].get("experience"), 60)
+
+    def test_air_group_rest_report(self):
+        from unittest import mock
+        import witpae_editor
+        from witpae import airrest
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.notebook.select(app.reports_tab)
+        self.root.update()
+        tabs = [app.reports_notebook.tab(t, "text") for t in app.reports_notebook.tabs()]
+        self.assertEqual(tabs.index("Air group rest"), tabs.index("Withdrawals") + 1)
+        tree, cands = app.rest_tree, app.rest_candidate_tree
+        self.assertEqual(app.rest_side_var.get(), "Allied")
+        self.assertEqual(len(tree.get_children()), 25)
+        fatigue = [float(tree.set(i, "fatigue")) for i in tree.get_children()]
+        self.assertEqual(fatigue, sorted(fatigue, reverse=True))
+        self.assertTrue(all(app.groups[int(i)].side == "Allied" for i in tree.get_children()))
+        self.assertEqual(len(cands.get_children()), 0)
+        app.rest_side_var.set("Japanese")
+        app.refresh_air_rest()
+        self.assertTrue(all(app.groups[int(i)].side == "Japanese" for i in tree.get_children()))
+        app.rest_side_var.set("Allied")
+        app.refresh_air_rest()
+        # Pick a fatigued group that has candidates.
+        first = next(i for i in tree.get_children()
+                     if airrest.candidates(app.rest_rows, app.rest_by_id[int(i)]))
+        tree.selection_set(first)
+        self.root.update()
+        tired = app.rest_by_id[int(first)]
+        found = airrest.candidates(app.rest_rows, tired)
+        self.assertEqual([int(i) for i in cands.get_children()], [r.group.id for r in found])
+        same = [r for r in found if r.type_id == tired.type_id]
+        self.assertEqual(sum("(same)" in cands.set(i, "type") for i in cands.get_children()), len(same))
+        self.assertLessEqual(max(float(cands.set(i, "fatigue")) for i in cands.get_children()), 10)
+        # Air force is marked like the type, and Hexes away is the distance to the tired group, nearest first within
+        # an air force.
+        self.assertEqual(tree.set(first, "nation"), tired.nation)
+        self.assertEqual(sum("(same)" in cands.set(i, "nation") for i in cands.get_children()),
+                         sum(r.nation_id == tired.nation_id for r in found))
+        away = [int(cands.set(i, "away")) for i in cands.get_children()]
+        self.assertEqual(away, [airrest.hexes_away(r, tired) for r in found])
+        same_force = [a for a, r in zip(away, found) if r.nation_id == tired.nation_id]
+        self.assertEqual(same_force, sorted(same_force))
+        self.assertTrue(all(r.nation_id == tired.nation_id for r in found[:len(same_force)]))
+        # Filters.
+        app.rest_max_fatigue_var.set("0")
+        app.refresh_rest_candidates()
+        self.assertTrue(all(float(cands.set(i, "fatigue")) == 0 for i in cands.get_children()))
+        self.assertLessEqual(len(cands.get_children()), len(found))
+        app.rest_max_fatigue_var.set("99")
+        app.rest_min_distance_var.set("100000")
+        app.refresh_rest_candidates()
+        self.assertEqual(len(cands.get_children()), 0)
+        app.rest_min_distance_var.set("abc")
+        app.refresh_rest_candidates()
+        self.assertIn("whole numbers", app.rest_candidate_count.get())
+        app.rest_max_fatigue_var.set("10")
+        app.rest_min_distance_var.set("10")
+        app.refresh_rest_candidates()
+        self.assertEqual(len(cands.get_children()), len(found))
+        # A cancelled confirmation changes nothing.
+        target = app.groups[int(cands.get_children()[0])]
+        tired_group = tired.group
+        loc_tired, loc_target = tired_group.location_id, target.location_id
+        cands.selection_set(str(target.id))
+        with mock.patch.object(witpae_editor.messagebox, "askyesno", return_value=False) as ask:
+            app.exchange_rest_groups()
+        self.assertEqual(ask.call_count, 1)
+        self.assertIn(tired_group.name, ask.call_args[0][1])
+        self.assertIn(target.name, ask.call_args[0][1])
+        self.assertEqual((tired_group.location_id, target.location_id), (loc_tired, loc_target))
+        self.assertEqual(app.groups_edited, set())
+        self.assertFalse(app.dirty)
+        # Confirmed: the locations swap and both groups are marked edited.
+        with mock.patch.object(witpae_editor.messagebox, "askyesno", return_value=True):
+            app.exchange_rest_groups()
+        self.assertEqual((tired_group.location_id, target.location_id), (loc_target, loc_tired))
+        self.assertEqual(app.groups_edited, {tired_group.id, target.id})
+        self.assertTrue(app.dirty)
+        # The Air Groups list and this report show the new locations.
+        app.group_search_var.set("")
+        app.refresh_group_list()
+        self.assertEqual(app.group_tree.set(str(target.id), "location"), target.location_name)
+        self.assertEqual(tree.set(str(tired_group.id), "location"), tired_group.location_name)
+        # Without a selection, or when the exchange is refused, nothing happens.
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err, \
+                mock.patch.object(witpae_editor.messagebox, "askyesno") as ask:
+            cands.selection_remove(*cands.selection())
+            app.exchange_rest_groups()
+            self.assertEqual((err.call_count, ask.call_count), (1, 0))
+
+    def test_air_group_rest_exchange_refused(self):
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.notebook.select(app.reports_tab)
+        self.root.update()
+        tired = app.rest_by_id[int(app.rest_tree.get_children()[0])]
+        # Force an impossible pair: a replacement row for a group aboard a ship.
+        ship = next(g for g in app.groups.values() if g.location_id >= 18000)
+        app.rest_tree.selection_set(str(tired.group.id))
+        self.root.update()
+        app.rest_candidates = {"x": tired._replace(group=ship)}
+        app.rest_candidate_tree.insert("", "end", iid="x", values=[""] * 11)
+        app.rest_candidate_tree.selection_set("x")
+        before = tired.group.location_id
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err, \
+                mock.patch.object(witpae_editor.messagebox, "askyesno") as ask:
+            app.exchange_rest_groups()
+        self.assertEqual((err.call_count, ask.call_count), (1, 0))
+        self.assertEqual(tired.group.location_id, before)
+        self.assertFalse(app.dirty)
 
 
 if __name__ == "__main__":
