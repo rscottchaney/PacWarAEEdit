@@ -38,8 +38,9 @@ COLUMNS = [
 ]
 COLUMN_BY_ID = {c[0]: c for c in COLUMNS}
 # Cell text where it differs from the sort value: a short place's supply reads "have / required", as for land units.
-BASE_TEXT = {"supply": lambda b: f"{b.get('supply')} / {b.get('supply_required')}" if b.supply_short
-             else b.get("supply")}
+BASE_TEXT = {"supply": lambda b: f"{b.get('supply'):,} / {b.get('supply_required'):,}" if b.supply_short
+             else f"{b.get('supply'):,}",
+             "fuel": lambda b: f"{b.get('fuel'):,}"}
 
 AIRCRAFT_COLUMNS = [
     ("id", "ID", 55, True, lambda a: a.id),
@@ -741,6 +742,8 @@ REST_COLUMNS = [
 REST_CANDIDATE_COLUMNS = [c for c in REST_COLUMNS if c[0] != "exp"]
 REST_TOP_COLUMNS = [c for c in REST_COLUMNS if c[0] != "away"]
 REST_LEFT = ("name", "aircraft", "type", "nation", "location")
+REST_SHORT_NOTE = ("The 25 most fatigued land based air groups; select one to list rested replacements of the same role. "
+                   "Double-click opens the group.")
 REST_NOTE = (
     "The 25 most fatigued arrived, land based air groups of the side. Fatigue and Exp are averages over the joined "
     "pilots (active, delay 0), as in the game; groups without joined pilots are left out. Enemy hexes is the straight "
@@ -1040,6 +1043,86 @@ def _fix_treeview_tag_colours():
                                           if m[:2] != ("!disabled", "!selected")]})
 
 
+DAGGER_TIP = "Not yet checked in the game"
+
+
+class Tooltip:
+    """A small hover note for a widget: shown after a short delay, hidden on leave or click; one window at a time."""
+
+    DELAY = 500
+    _open = None  # the Tooltip whose window is on screen
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.window = None
+        self._job = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+        widget.bind("<Destroy>", self.hide, add="+")
+
+    def _schedule(self, event=None):
+        self._cancel()
+        self._job = self.widget.after(self.DELAY, self.show)
+
+    def _cancel(self):
+        if self._job is not None:
+            try:
+                self.widget.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+
+    def show(self):
+        self._job = None
+        if Tooltip._open is not None:
+            Tooltip._open.hide()
+        try:
+            window = tk.Toplevel(self.widget)
+            window.wm_overrideredirect(True)
+            tk.Label(window, text=self.text, background="#ffffe1", foreground="black", relief="solid",
+                     borderwidth=1, padx=4, pady=1).pack()
+            window.wm_geometry(f"+{self.widget.winfo_rootx() + 12}+{self.widget.winfo_rooty() + self.widget.winfo_height() + 4}")
+        except tk.TclError:
+            return
+        self.window = window
+        Tooltip._open = self
+
+    def hide(self, event=None):
+        self._cancel()
+        window, self.window = self.window, None
+        if Tooltip._open is self:
+            Tooltip._open = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+
+def set_placeholder(container, text):
+    """Cover `container` with a centred gray message (text), or remove it (text None). The container's size is unchanged."""
+    label = getattr(container, "_placeholder", None)
+    if text is None:
+        if label is not None:
+            label.place_forget()
+        return
+    if label is None:
+        label = container._placeholder = ttk.Label(container, anchor="center", foreground="gray")
+    label.configure(text=text)
+    label.place(x=0, y=0, relwidth=1, relheight=1)
+    label.lift()
+
+
+def placeholder_on_title(container, title_var, text):
+    """Show the placeholder while title_var holds a "(select ...)" prompt, the real content otherwise."""
+    def update(*args):
+        set_placeholder(container, text if title_var.get().startswith("(select") else None)
+    title_var.trace_add("write", update)
+    update()
+
+
 class ScrollableFrame(ttk.LabelFrame):
     """A LabelFrame whose contents scroll vertically when the window is too short for them.
 
@@ -1062,6 +1145,10 @@ class ScrollableFrame(ttk.LabelFrame):
         self.inner.bind("<Configure>", self._inner_resized)
         self.canvas.bind("<Configure>", self._canvas_resized)
         self._bind_wheel()
+
+    def set_placeholder(self, text):
+        """Show a message instead of the contents (text), or the contents again (None)."""
+        set_placeholder(self.canvas, text)
 
     def _inner_resized(self, event):
         self.canvas.configure(width=event.width, height=event.height,
@@ -1422,6 +1509,7 @@ class EditorApp:
         self._form_entries = {}  # str(variable) -> its entries
         self._form_typing = set()  # variables whose entry is handling an editing key right now
         self._form_pending = set()  # variables whose text differs from the baseline
+        self._form_vars = {}  # str(variable) -> the variable
         variables = {}
         for apply, group in forms:
             for var in group:
@@ -1429,7 +1517,7 @@ class EditorApp:
                 self._form_apply[key] = apply
                 self._form_baseline[key] = var.get()
                 self._form_entries[key] = []
-                variables[key] = var
+                variables[key] = self._form_vars[key] = var
         stack = [self.root]
         while stack:
             widget = stack.pop()
@@ -1489,6 +1577,42 @@ class EditorApp:
         for entry in self._form_entries[key]:
             entry.configure(style="Pending.TEntry" if pending else "")
 
+    def _form_revert(self, event):
+        """Esc in a form entry puts every typed, unapplied field of that form back to the text it had."""
+        widget = event.widget
+        if not isinstance(widget, ttk.Entry):
+            return
+        key = str(widget.cget("textvariable"))
+        if widget not in self._form_entries.get(key, ()):
+            return
+        apply = self._form_apply[key]
+        for other in [k for k in self._form_pending if self._form_apply[k] == apply]:
+            self._form_vars[other].set(self._form_baseline[other])
+
+    def select_tab_number(self, number):
+        """Ctrl+1..9: show the main tab at that position (1 is Bases)."""
+        self.notebook.select(number - 1)
+
+    def focus_search(self):
+        """Ctrl+F: focus the search box of the page on show (the selected tab, and sub-tab, down to a page with one).
+
+        Returns the entry, None when the page has none."""
+        names = {str(v) for k, v in vars(self).items() if k.endswith("search_var") and isinstance(v, tk.StringVar)}
+        stack = [self.root.nametowidget(self.notebook.select())]
+        while stack:
+            widget = stack.pop(0)
+            if isinstance(widget, ttk.Notebook):
+                if widget.select():
+                    stack.append(widget.nametowidget(widget.select()))
+                continue
+            if isinstance(widget, ttk.Entry) and str(widget.cget("textvariable")) in names:
+                widget.focus_set()
+                widget.selection_range(0, "end")
+                widget.icursor("end")
+                return widget
+            stack.extend(widget.winfo_children())
+        return None
+
     def pending_count(self):
         """How many form fields hold typed text that was never applied."""
         return len(self._form_pending)
@@ -1509,6 +1633,16 @@ class EditorApp:
                 for col in widget["columns"]:
                     info = widget.column(col)
                     widget.column(col, width=round(info["width"] * factor), minwidth=round(info["minwidth"] * factor))
+
+    @staticmethod
+    def _field_label(parent, text, verified=True):
+        """A detail-panel label; one marked with a dagger (or not verified) explains it in a tooltip."""
+        if not verified:
+            text += " †"
+        label = ttk.Label(parent, text=text)
+        if text.endswith("†"):
+            label.tooltip = Tooltip(label, DAGGER_TIP)
+        return label
 
     def _list_detail(self, parent, title):
         """A list pane (returned as `left`) and a scrolling detail panel (its `.inner`, as `right`) with a draggable divider."""
@@ -1535,6 +1669,10 @@ class EditorApp:
         self.root.bind("<Control-o>", lambda e: self.open_dialog())
         self.root.bind("<Control-s>", lambda e: self.save_as())
         self.root.bind("<Alt-Left>", lambda e: self.go_back())
+        self.root.bind("<Control-f>", lambda e: self.focus_search())
+        for number in range(1, 10):
+            self.root.bind(f"<Control-Key-{number}>", lambda e, n=number: self.select_tab_number(n))
+        self.root.bind("<Escape>", self._form_revert)
 
     def _build_header(self):
         # The file name goes in the window title; the save title and key variant live in File > Save properties,
@@ -1616,11 +1754,11 @@ class EditorApp:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
 
         self.detail_title = tk.StringVar(value="(select a base)")
+        placeholder_on_title(right.master, self.detail_title, "Select a base to see and edit it")
         ttk.Label(right, textvariable=self.detail_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         for row, f in enumerate(bases.FIELDS, start=1):
-            label = f.label + ("" if f.verified else " (unverified)") + ("" if f.editable else " (read-only)")
-            ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            self._field_label(right, f.label, f.verified).grid(row=row, column=0, sticky="w", pady=2)
             var = tk.StringVar()
             self.field_vars[f.name] = var
             entry = ttk.Entry(right, textvariable=var, width=14, state="normal" if f.editable else "readonly")
@@ -2259,6 +2397,9 @@ class EditorApp:
         self.wd_tree.tag_configure("overdue", foreground="red")
         self.wd_tree.tag_configure("due", foreground="#b35900")
 
+    def show_rest_help(self):
+        messagebox.showinfo("Air group rest", REST_NOTE)
+
     def _build_air_rest_report(self):
         rep = self.rest_frame = ttk.Frame(self.reports_notebook, padding=4)
         self.reports_notebook.add(rep, text="Air group rest")
@@ -2269,7 +2410,12 @@ class EditorApp:
         self._report_combo(bar, "Side:", self.rest_side_var, ["Allied", "Japanese"], self.refresh_air_rest, 9)
         self.rest_count = tk.StringVar()
         ttk.Label(bar, textvariable=self.rest_count).pack(side="left", padx=8)
-        ttk.Label(rep, text=REST_NOTE, wraplength=1100, justify="left").pack(side="top", anchor="w", pady=(4, 0))
+        note = ttk.Frame(rep)
+        note.pack(side="top", fill="x", pady=(4, 0))
+        self.rest_note_label = ttk.Label(note, text=REST_SHORT_NOTE)
+        self.rest_note_label.pack(side="left")
+        self.rest_help_button = ttk.Button(note, text="?", width=2, command=self.show_rest_help)
+        self.rest_help_button.pack(side="left", padx=6)
         top = ttk.Frame(rep)
         top.pack(side="top", fill="both", expand=True, pady=(4, 0))
         self.rest_tree = self._report_tree(top, REST_TOP_COLUMNS, lambda c: None, REST_LEFT, self.open_rest_group)
@@ -2353,7 +2499,11 @@ class EditorApp:
         ttk.Label(bar, text="Search:").pack(side="left")
         self.aircraft_search_var = tk.StringVar()
         self.aircraft_search_var.trace_add("write", lambda *a: self.refresh_aircraft_list())
-        ttk.Entry(bar, textvariable=self.aircraft_search_var, width=20).pack(side="left", padx=4)
+        self.aircraft_search_entry = ttk.Entry(bar, textvariable=self.aircraft_search_var, width=20)
+        self.aircraft_search_entry.pack(side="left", padx=4)
+        self.aircraft_active_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Active only", variable=self.aircraft_active_var,
+                        command=self.refresh_aircraft_list).pack(side="left", padx=4)
         self.aircraft_tree = ttk.Treeview(left, columns=[c[0] for c in AIRCRAFT_COLUMNS], show="headings",
                                           selectmode="browse")
         for cid, heading, width, _numeric, _get in AIRCRAFT_COLUMNS:
@@ -2371,6 +2521,7 @@ class EditorApp:
         self.aircraft_picture = self._picture_label(right)
         self.aircraft_picture.master.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         self.aircraft_title = tk.StringVar(value="(select an aircraft)")
+        placeholder_on_title(right.master, self.aircraft_title, "Select an aircraft to see and edit it")
         ttk.Label(right, textvariable=self.aircraft_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(0, 6))
         rows = [(f.name, f.label) for f in aircraft.SCALAR_FIELDS] + [("from", "Available from (m/yy)"),
@@ -2406,13 +2557,13 @@ class EditorApp:
         row += 1
         self.aircraft_info = {}
         self.aircraft_info_labels = {}
-        for name, label in (("type", "Type (read-only)"), ("nation", "Nation (read-only)"),
-                            ("bitmap", "Picture number (read-only)"), ("upgrade", "Upgrade (read-only)"), ("engines", "Engines (read-only)"), ("gun", "Gun value (read-only)"),
+        for name, label in (("type", "Type"), ("nation", "Nation"),
+                            ("bitmap", "Picture number"), ("upgrade", "Upgrade †"), ("engines", "Engines"), ("gun", "Gun value"),
                             ("endurance", "Endurance (calculated)"),
-                            ("used", "Used (read-only)"), ("last_turn", "Produced last turn (read-only)"),
-                            ("this_month", "Produced this month (read-only)"),
-                            ("mods", "Maneuver mods (read-only)")):
-            ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
+                            ("used", "Used"), ("last_turn", "Produced last turn"),
+                            ("this_month", "Produced this month"),
+                            ("mods", "Maneuver mods")):
+            self._field_label(right, label).grid(row=row, column=0, sticky="w", pady=1)
             self.aircraft_info[name] = tk.StringVar()
             self.aircraft_info_labels[name] = ttk.Label(right, textvariable=self.aircraft_info[name])
             self.aircraft_info_labels[name].grid(row=row, column=1, sticky="w", padx=(8, 0))
@@ -2455,6 +2606,7 @@ class EditorApp:
         self.ship_tree.bind("<<TreeviewSelect>>", lambda e: self.on_ship_select())
 
         self.ship_title = tk.StringVar(value="(select a ship class)")
+        placeholder_on_title(right.master, self.ship_title, "Select a ship class to see and edit it")
         ttk.Label(right, textvariable=self.ship_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row = 1
@@ -2467,10 +2619,10 @@ class EditorApp:
         ttk.Button(right, text="Apply", command=self.apply_ship).grid(row=row, column=0, columnspan=2, pady=6)
         row += 1
         self.ship_info = {}
-        for name, label in (("type", "Type (read-only)"), ("nation", "Nation (read-only)"),
-                            ("displacement", "Displacement (unverified, read-only)"),
-                            ("date", "Date (unverified, read-only)")):
-            ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
+        for name, label in (("type", "Type"), ("nation", "Nation"),
+                            ("displacement", "Displacement †"),
+                            ("date", "Date †")):
+            self._field_label(right, label).grid(row=row, column=0, sticky="w", pady=1)
             self.ship_info[name] = tk.StringVar()
             ttk.Label(right, textvariable=self.ship_info[name]).grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
@@ -2534,6 +2686,7 @@ class EditorApp:
         self.shiprec_tree.bind("<<TreeviewSelect>>", lambda e: self.on_shiprec_select())
 
         self.shiprec_title = tk.StringVar(value="(select a ship)")
+        placeholder_on_title(right.master, self.shiprec_title, "Select a ship to see and edit it")
         ttk.Label(right, textvariable=self.shiprec_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row = 1
@@ -2551,9 +2704,9 @@ class EditorApp:
         row += 1
         self.shiprec_info = {}
         self.shiprec_info_labels = {}
-        for name, label in (("class", "Class (read-only)"), ("nation", "Nation (read-only)"),
-                            ("base", "Current base (read-only)"), ("tf", "Task force (read-only)"),
-                            ("arrival", "Days to arrival (read-only)")):
+        for name, label in (("class", "Class"), ("nation", "Nation"),
+                            ("base", "Current base"), ("tf", "Task force"),
+                            ("arrival", "Days to arrival")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.shiprec_info[name] = tk.StringVar()
             self.shiprec_info_labels[name] = ttk.Label(right, textvariable=self.shiprec_info[name])
@@ -2618,11 +2771,12 @@ class EditorApp:
         self.tf_tree.bind("<<TreeviewSelect>>", lambda e: self.on_tf_select())
 
         self.tf_title = tk.StringVar(value="(select a task force)")
+        placeholder_on_title(right.master, self.tf_title, "Select a task force to see it")
         ttk.Label(right, textvariable=self.tf_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row = 1
-        for name, label in (("hex", "Hex x,y (read-only)"), ("location", "Location (read-only)"),
-                            ("side", "Side (read-only)")):
+        for name, label in (("hex", "Hex x,y"), ("location", "Location"),
+                            ("side", "Side")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.tf_info[name] = tk.StringVar()
             self.tf_info_labels[name] = ttk.Label(right, textvariable=self.tf_info[name])
@@ -2751,12 +2905,12 @@ class EditorApp:
         self.group_tree.bind("<<TreeviewSelect>>", lambda e: self.on_group_select())
 
         self.group_title = tk.StringVar(value="(select an air group)")
+        placeholder_on_title(right.master, self.group_title, "Select an air group to see and edit it")
         ttk.Label(right, textvariable=self.group_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row = 1
         for f in airgroups.GROUP_FIELDS:
-            ttk.Label(right, text=f.label + ("" if f.verified else " (unverified)")).grid(
-                row=row, column=0, sticky="w", pady=2)
+            self._field_label(right, f.label, f.verified).grid(row=row, column=0, sticky="w", pady=2)
             self.group_vars[f.name] = tk.StringVar()
             ttk.Entry(right, textvariable=self.group_vars[f.name],
                       width=12 if f.name in airgroups.DATE_FIELDS else 10).grid(
@@ -2766,10 +2920,10 @@ class EditorApp:
         row += 1
         self.group_info = {}
         self.group_info_labels = {}
-        for name, label in (("aircraft", "Aircraft"), ("upgrade", "Upgrade to"), ("planes", "Aircraft total (read-only)"),
-                            ("pilots", "Pilot count byte (read-only, meaning unclear)"), ("leader", "Commander (read-only)"),
-                            ("formation", "Formation (read-only)"), ("parent", "Parent group (read-only)"),
-                            ("return_as", "Returns as (read-only)"), ("location", "Location")):
+        for name, label in (("aircraft", "Aircraft"), ("upgrade", "Upgrade to"), ("planes", "Aircraft total"),
+                            ("pilots", "Pilot count byte (meaning unclear)"), ("leader", "Commander"),
+                            ("formation", "Formation"), ("parent", "Parent group"),
+                            ("return_as", "Returns as"), ("location", "Location")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.group_info[name] = tk.StringVar()
             self.group_info_labels[name] = ttk.Label(right, textvariable=self.group_info[name])
@@ -2851,6 +3005,8 @@ class EditorApp:
                     side="left", padx=(0, 4))
         self.pool_button = ttk.Button(box, text="Apply pilot pool", command=self.apply_pool, state="disabled")
         self.pool_button.grid(row=3 + pilotpool.INTAKES // per_row, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        # After the contents so the message is stacked above them.
+        placeholder_on_title(box, self.pool_title, "Select a nation to see and edit it")
 
     def _build_planes(self, parent, row):
         """Ready / maintenance / damaged / reserve split of the group's planes, and the total.
@@ -3071,12 +3227,12 @@ class EditorApp:
         self.unit_tree.bind("<<TreeviewSelect>>", lambda e: self.on_unit_select())
 
         self.unit_title = tk.StringVar(value="(select a land unit)")
+        placeholder_on_title(right.master, self.unit_title, "Select a land unit to see and edit it")
         ttk.Label(right, textvariable=self.unit_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row = 1
         for f in landunits.FIELDS:
-            ttk.Label(right, text=f.label + ("" if f.verified else " (unverified)")).grid(
-                row=row, column=0, sticky="w", pady=2)
+            self._field_label(right, f.label, f.verified).grid(row=row, column=0, sticky="w", pady=2)
             self.unit_vars[f.name] = tk.StringVar()
             ttk.Entry(right, textvariable=self.unit_vars[f.name], width=12).grid(
                 row=row, column=1, padx=(8, 0), pady=2)
@@ -3085,10 +3241,10 @@ class EditorApp:
         row += 1
         self.unit_info = {}
         self.unit_info_labels = {}
-        for name, label in (("hq", "HQ (read-only)"), ("location", "Location"),
-                            ("target", "Target (set by a move)"), ("required", "Supplies required (read-only)"),
-                            ("support", "Support (game, read-only)"),
-                            ("support_required", "Support required (game, read-only)"),
+        for name, label in (("hq", "HQ"), ("location", "Location"),
+                            ("target", "Target (set by a move)"), ("required", "Supplies required"),
+                            ("support", "Support (game)"),
+                            ("support_required", "Support required (game)"),
                             ("support_estimate", "Support required (estimate)"),
                             ("aviation_support", "Aviation support at location")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
@@ -3174,6 +3330,7 @@ class EditorApp:
         self.ldr_tree.bind("<Double-1>", lambda e: self.jump_to_ldr_unit())
 
         self.ldr_title = tk.StringVar(value="(select a leader)")
+        placeholder_on_title(right.master, self.ldr_title, "Select a leader to see and edit it")
         ttk.Label(right, textvariable=self.ldr_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         row = 1
@@ -3186,10 +3343,10 @@ class EditorApp:
         self.ldr_button.grid(row=row, column=0, columnspan=2, pady=6)
         row += 1
         self.ldr_info = {}
-        for name, label in (("rank", "Rank (read-only)"), ("branch", "Branch"), ("nation", "Nation"),
-                            ("type", "Type (read-only)"), ("political", "Political (unverified)"),
+        for name, label in (("rank", "Rank"), ("branch", "Branch"), ("nation", "Nation"),
+                            ("type", "Type"), ("political", "Political †"),
                             ("delay", "Delay, days"), ("commands", "Commands")):
-            ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
+            self._field_label(right, label).grid(row=row, column=0, sticky="w", pady=1)
             self.ldr_info[name] = tk.StringVar()
             ttk.Label(right, textvariable=self.ldr_info[name]).grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
@@ -3668,6 +3825,8 @@ class EditorApp:
         for a in rows:
             tags = ("edited",) if a.id in self.aircraft_edited else ()
             if game_date and not a.is_available(*game_date):
+                if self.aircraft_active_var.get():
+                    continue
                 tags += ("pending",)
             self.aircraft_tree.insert("", "end", iid=str(a.id), values=self._aircraft_row(a), tags=tags)
         if selected is not None and self.aircraft_tree.exists(str(selected)):
@@ -3702,7 +3861,7 @@ class EditorApp:
         self.aircraft_vars["pool"].set(str(a.pool))
         self.aircraft_carrier_var.set(a.get_carrier())
         info = {"type": a.type, "nation": a.nation,
-                "bitmap": str(a.bitmap), "upgrade": f"{a.upgrade_text} (unverified)",
+                "bitmap": str(a.bitmap), "upgrade": a.upgrade_text,
                 "engines": a.engines_text,
                 "gun": str(a.gun_value),
                 "endurance": "-" if a.endurance is None else str(a.endurance),
@@ -5417,7 +5576,8 @@ class EditorApp:
                                     ((self.search_var, ""), (self.side_var, "All")), self.refresh_list)
         if kind == "aircraft":
             return self._select_row(self.aircraft_tab, self.aircraft_tree, iid,
-                                    ((self.aircraft_search_var, ""),), self.refresh_aircraft_list)
+                                    ((self.aircraft_search_var, ""), (self.aircraft_active_var, False)),
+                                    self.refresh_aircraft_list)
         return self._select_row(self.ships_tab, self.ship_tree, iid,
                                 ((self.ship_search_var, ""),), self.refresh_ship_list)
 
