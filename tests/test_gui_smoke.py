@@ -69,6 +69,88 @@ class GuiSmokeTests(unittest.TestCase):
         self.root.update_idletasks()
         self.assertLessEqual(self.root.winfo_reqheight(), 1150)
 
+    def _panel_of(self, widget):
+        import witpae_editor
+        while not isinstance(widget, witpae_editor.ScrollableFrame):
+            widget = widget.master
+        return widget
+
+    def test_detail_panels_scroll_on_a_small_screen(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        # A withdrawn window is never resized, so the panels would not see the small height.
+        self.root.deiconify()
+        base_panel = self._panel_of(app.apply_btn)
+        group_panel = self._panel_of(app.group_aircraft_button)
+        self.root.update()
+        # Natural size: nothing scrolls.
+        for tab, panel in ((app.bases_tab, base_panel), (app.groups_tab, group_panel)):
+            app.notebook.select(tab)
+            self.root.update()
+            self.assertFalse(panel._scrollbar_shown)
+        self.root.geometry("1368x850")
+        for tab, panel, widget in ((app.bases_tab, base_panel, app.apply_btn),
+                                   (app.groups_tab, group_panel, app.group_aircraft_button)):
+            app.notebook.select(tab)
+            self.root.update()
+            self.assertTrue(panel._scrollbar_shown)
+            self.assertTrue(panel.scrollbar.winfo_ismapped())
+            panel.canvas.yview_moveto(1.0)
+            self.root.update()
+            top = widget.winfo_rooty() - panel.canvas.winfo_rooty()
+            self.assertGreaterEqual(top, 0)
+            self.assertLessEqual(top + widget.winfo_height(), panel.canvas.winfo_height())
+        # Back to the natural size hides the bar and resets the view.
+        self.root.geometry("")
+        app.notebook.select(app.bases_tab)
+        self.root.update()
+        self.assertFalse(base_panel._scrollbar_shown)
+        self.assertEqual(base_panel.canvas.yview()[0], 0.0)
+
+    def test_list_and_detail_are_in_a_draggable_pane(self):
+        import witpae_editor
+        from tkinter import ttk
+        app = witpae_editor.EditorApp(self.root)
+        panes = self._panel_of(app.apply_btn).master
+        self.assertIsInstance(panes, ttk.PanedWindow)
+        self.assertEqual(len(panes.panes()), 2)
+
+    def test_high_dpi_widens_columns_and_rows(self):
+        import tkinter as tk
+        from tkinter import font as tkfont, ttk
+        import witpae_editor
+        style = ttk.Style()
+        old_rowheight = style.lookup("Treeview", "rowheight")
+        old_scaling = self.root.tk.call("tk", "scaling")
+
+        normal = witpae_editor.EditorApp(self.root)
+        width = int(normal.tree.column("name", "width"))
+        minwidth = int(normal.tree.column("name", "minwidth"))
+        self.assertEqual(style.lookup("Treeview", "rowheight"), old_rowheight)
+        # Scaling and the style are interpreter-wide; put them back before tearDown destroys the root.
+        try:
+            self.root.tk.call("tk", "scaling", 2.6667)
+            self.assertAlmostEqual(witpae_editor._dpi_factor(self.root), 2.0, places=2)
+            other = tk.Toplevel(self.root)
+            other.withdraw()
+            big = witpae_editor.EditorApp(other)
+            self.assertEqual(int(big.tree.column("name", "width")), width * 2)
+            self.assertEqual(int(big.tree.column("name", "minwidth")), minwidth * 2)
+            self.assertGreaterEqual(int(style.lookup("Treeview", "rowheight")),
+                                    tkfont.nametofont("TkDefaultFont").metrics("linespace"))
+        finally:
+            self.root.tk.call("tk", "scaling", old_scaling)
+            style.configure("Treeview", rowheight=old_rowheight)
+
+    def test_fit_window(self):
+        from witpae_editor import fit_window
+        self.assertIsNone(fit_window(1669, 1042, 3440, 1400, 32))
+        self.assertIsNone(fit_window(1000, 800, 1000, 832, 32))
+        self.assertEqual(fit_window(1669, 1042, 1368, 850, 32), (1368, 818))
+        self.assertEqual(fit_window(1200, 1042, 1368, 850, 32), (1200, 818))
+        self.assertEqual(fit_window(1669, 700, 1368, 850, 32), (1368, 700))
+
     def test_pbem_save_cannot_be_saved_even_after_retitling(self):
         import tempfile
         from unittest import mock

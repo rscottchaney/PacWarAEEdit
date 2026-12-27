@@ -13,7 +13,7 @@ import struct
 import sys
 from types import SimpleNamespace
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from witpae import (aircraft, airgroups, airproduction, airrest, alerts, bases, chart, combat, events, factories, history, inconsistencies, industry, intel, landunits, lcuproduction, lcutargets, leaders, losses, mapview, minefields,
                     pilotpool, planeart, regions, reports, shipproduction, shipratings, shiprecords, shiprepair, ships,
@@ -1018,6 +1018,109 @@ def _fix_treeview_tag_colours():
                                           if m[:2] != ("!disabled", "!selected")]})
 
 
+class ScrollableFrame(ttk.LabelFrame):
+    """A LabelFrame whose contents scroll vertically when the window is too short for them.
+
+    Put widgets in `.inner`. The canvas asks for the inner frame's natural size, so on a big screen the panel looks and
+    sizes exactly as a plain LabelFrame would; the scrollbar only appears when the panel is given less height.
+    """
+
+    # Widgets that scroll themselves keep the mouse wheel.
+    _OWN_WHEEL = (ttk.Treeview, tk.Text, tk.Listbox, ttk.Combobox)
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent, **kw)
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = ttk.Frame(self.canvas, padding=8)
+        self._window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self._scrollbar_shown = False
+        self.inner.bind("<Configure>", self._inner_resized)
+        self.canvas.bind("<Configure>", self._canvas_resized)
+        self._bind_wheel()
+
+    def _inner_resized(self, event):
+        self.canvas.configure(width=event.width, height=event.height,
+                              scrollregion=(0, 0, event.width, event.height))
+        self._update_scrollbar()
+
+    def _canvas_resized(self, event):
+        self.canvas.itemconfigure(self._window, width=max(event.width, self.inner.winfo_reqwidth()))
+        self._update_scrollbar()
+
+    def _update_scrollbar(self):
+        need = self.inner.winfo_reqheight() > self.canvas.winfo_height() > 1
+        if need and not self._scrollbar_shown:
+            self.scrollbar.pack(side="right", fill="y", before=self.canvas)
+            self._scrollbar_shown = True
+        elif not need and self._scrollbar_shown:
+            self.scrollbar.pack_forget()
+            self._scrollbar_shown = False
+            self.canvas.yview_moveto(0)
+
+    def _bind_wheel(self):
+        # One handler per interpreter, not per panel, so destroyed panels leave nothing behind.
+        if getattr(self.winfo_toplevel(), "_scrollable_wheel_bound", False):
+            return
+        self.winfo_toplevel()._scrollable_wheel_bound = True
+        self.bind_all("<MouseWheel>", self._on_wheel, add="+")
+
+    @staticmethod
+    def _on_wheel(event):
+        try:
+            widget = event.widget.winfo_containing(event.x_root, event.y_root)
+        except (KeyError, tk.TclError):
+            return
+        while widget is not None:
+            if isinstance(widget, ScrollableFrame):
+                if widget._scrollbar_shown:
+                    widget.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return
+            if isinstance(widget, ScrollableFrame._OWN_WHEEL):
+                return
+            widget = widget.master
+
+
+def fit_window(req_w, req_h, area_w, area_h, title_h):
+    """Size to give a window of the requested size on a work area, or None when it already fits."""
+    width = min(req_w, area_w)
+    height = min(req_h, area_h - title_h)
+    if (width, height) == (req_w, req_h):
+        return None
+    return width, height
+
+
+def _dpi_factor(root):
+    """How much larger than 100% (96 dpi) the display is; Tk scaling is dpi / 72 points."""
+    return max(1.0, float(root.tk.call("tk", "scaling")) / (96 / 72))
+
+
+def _work_area(root):
+    """(width, height) of the screen minus the taskbar; Windows only, with a plain screen-size fallback."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+            return rect.right - rect.left, rect.bottom - rect.top
+    return root.winfo_screenwidth(), root.winfo_screenheight() - 80
+
+
+def _set_dpi_aware():
+    """Opt in to system DPI awareness before the first window exists, so Windows does not bitmap-scale the editor."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except AttributeError:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except OSError:
+        pass  # already set (E_ACCESSDENIED), e.g. by a manifest
+
+
 class EditorApp:
     def __init__(self, root):
         self.root = root
@@ -1209,8 +1312,38 @@ class EditorApp:
         self._build_header()
         self._build_body()
         self.status = tk.StringVar(value="No save loaded")
-        ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w").pack(side="bottom", fill="x")
+        self.status_label = ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w")
         root.protocol("WM_DELETE_WINDOW", self.quit)
+        # Packed last so it is built after the tabs, but ahead of the notebook so a short window clips tabs, not this.
+        self.status_label.pack(side="bottom", fill="x", before=self.notebook)
+        self._scale_for_dpi()
+
+    def _scale_for_dpi(self):
+        """Pixel sizes do not follow Tk's scaling; widen the tables and heighten their rows on a high-DPI screen."""
+        factor = _dpi_factor(self.root)
+        if factor <= 1.01:
+            return
+        style = ttk.Style()
+        linespace = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        style.configure("Treeview", rowheight=linespace + round(4 * factor))
+        stack = [self.root]
+        while stack:
+            widget = stack.pop()
+            stack.extend(widget.winfo_children())
+            if isinstance(widget, ttk.Treeview):
+                for col in widget["columns"]:
+                    info = widget.column(col)
+                    widget.column(col, width=round(info["width"] * factor), minwidth=round(info["minwidth"] * factor))
+
+    def _list_detail(self, parent, title):
+        """A list pane (returned as `left`) and a scrolling detail panel (its `.inner`, as `right`) with a draggable divider."""
+        panes = ttk.PanedWindow(parent, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        left = ttk.Frame(panes)
+        panel = ScrollableFrame(panes, text=title)
+        panes.add(left, weight=1)
+        panes.add(panel, weight=0)
+        return left, panel.inner
 
     # ---- widgets -------------------------------------------------------
 
@@ -1254,8 +1387,7 @@ class EditorApp:
         self._build_intel_tab()
         self._build_map_tab()
 
-        left = ttk.Frame(body)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(body, "Base")
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
         ttk.Label(bar, text="Search:").pack(side="left")
@@ -1283,8 +1415,6 @@ class EditorApp:
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_select())
 
-        right = ttk.LabelFrame(body, text="Base", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
         self.detail_title = tk.StringVar(value="(select a base)")
         ttk.Label(right, textvariable=self.detail_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
@@ -1968,8 +2098,7 @@ class EditorApp:
     def _build_aircraft_tab(self):
         tab = self.aircraft_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Aircraft")
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Aircraft")
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
         ttk.Label(bar, text="Search:").pack(side="left")
@@ -1990,8 +2119,6 @@ class EditorApp:
         self.aircraft_tree.pack(side="left", fill="both", expand=True)
         self.aircraft_tree.bind("<<TreeviewSelect>>", lambda e: self.on_aircraft_select())
 
-        right = ttk.LabelFrame(tab, text="Aircraft", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
         self.aircraft_picture = self._picture_label(right)
         self.aircraft_picture.master.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         self.aircraft_title = tk.StringVar(value="(select an aircraft)")
@@ -2057,8 +2184,7 @@ class EditorApp:
     def _build_ships_tab(self):
         tab = self.ships_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Ship Classes")
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Ship class")
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
         ttk.Label(bar, text="Search:").pack(side="left")
@@ -2077,8 +2203,6 @@ class EditorApp:
         self.ship_tree.pack(side="left", fill="both", expand=True)
         self.ship_tree.bind("<<TreeviewSelect>>", lambda e: self.on_ship_select())
 
-        right = ttk.LabelFrame(tab, text="Ship class", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
         self.ship_title = tk.StringVar(value="(select a ship class)")
         ttk.Label(right, textvariable=self.ship_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
@@ -2128,8 +2252,7 @@ class EditorApp:
     def _build_shiprecs_tab(self):
         tab = self.shiprec_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Ships")
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Ship")
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
         ttk.Label(bar, text="Search:").pack(side="left")
@@ -2159,8 +2282,6 @@ class EditorApp:
         self.shiprec_tree.pack(side="left", fill="both", expand=True)
         self.shiprec_tree.bind("<<TreeviewSelect>>", lambda e: self.on_shiprec_select())
 
-        right = ttk.LabelFrame(tab, text="Ship", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
         self.shiprec_title = tk.StringVar(value="(select a ship)")
         ttk.Label(right, textvariable=self.shiprec_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
@@ -2219,8 +2340,7 @@ class EditorApp:
     def _build_taskforces_tab(self):
         tab = self.tf_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Task Forces")
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Task force")
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
         ttk.Label(bar, text="Search:").pack(side="left")
@@ -2244,8 +2364,6 @@ class EditorApp:
         self.tf_tree.pack(side="left", fill="both", expand=True)
         self.tf_tree.bind("<<TreeviewSelect>>", lambda e: self.on_tf_select())
 
-        right = ttk.LabelFrame(tab, text="Task force", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
         self.tf_title = tk.StringVar(value="(select a task force)")
         ttk.Label(right, textvariable=self.tf_title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
@@ -2334,10 +2452,7 @@ class EditorApp:
         self.groups_notebook.add(pool_page, text="Pilot pool")
         self._build_pilot_pool(pool_page)
         tab = groups_page
-        right = ttk.LabelFrame(tab, text="Air group", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Air group")
 
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
@@ -2625,10 +2740,7 @@ class EditorApp:
     def _build_units_tab(self):
         tab = self.units_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Land Units")
-        right = ttk.LabelFrame(tab, text="Land unit", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Land unit")
 
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
@@ -2743,10 +2855,7 @@ class EditorApp:
     def _build_leaders_tab(self):
         tab = self.leaders_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Leaders")
-        right = ttk.LabelFrame(tab, text="Leader", padding=8)
-        right.pack(side="right", fill="y", padx=(8, 0))
-        left = ttk.Frame(tab)
-        left.pack(side="left", fill="both", expand=True)
+        left, right = self._list_detail(tab, "Leader")
 
         bar = ttk.Frame(left)
         bar.pack(side="top", fill="x")
@@ -7168,8 +7277,15 @@ class EditorApp:
 
 
 def main(argv):
+    _set_dpi_aware()
     root = tk.Tk()
     app = EditorApp(root)
+    root.update_idletasks()
+    area_w, area_h = _work_area(root)
+    fit = fit_window(root.winfo_reqwidth(), root.winfo_reqheight(), area_w, area_h, round(32 * _dpi_factor(root)))
+    if fit:
+        root.geometry("%dx%d+0+0" % fit)
+    root.minsize(800, 500)
     if len(argv) > 1:
         if os.path.isdir(argv[1]):
             root.after_idle(lambda: app.open_dialog(argv[1]))
