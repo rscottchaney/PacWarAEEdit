@@ -151,6 +151,72 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(fit_window(1200, 1042, 1368, 850, 32), (1200, 818))
         self.assertEqual(fit_window(1669, 700, 1368, 850, 32), (1368, 700))
 
+    def test_file_name_in_window_title_and_save_properties_dialog(self):
+        from tkinter import ttk
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        # No header row above the tabs any more: the notebook is the first widget below the menu.
+        self.assertEqual(self.root.pack_slaves()[-1], app.notebook)
+        app.show_properties()  # nothing loaded: no dialog
+        self.assertIsNone(app.properties_window)
+        self.assertIn("Open a save first", app.status.get())
+        self.assertTrue(app.load(SAVE_015))
+        self.assertEqual(self.root.title(), f"{os.path.basename(SAVE_015)} - {witpae_editor.APP_TITLE}")
+        app.show_properties()
+        win = app.properties_window
+        self.root.update()
+        texts = []
+        stack = [win]
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if isinstance(w, ttk.Label):
+                texts.append(w.cget("text"))
+        self.assertIn(SAVE_015, texts)
+        self.assertIn(str(app.save.variant), texts)
+        app.show_properties()  # a second call reuses the open dialog
+        self.assertIs(app.properties_window, win)
+        app.title_var.set("retitled")
+        app.apply_title()
+        self.assertEqual(app.save.description, "retitled")
+        self.assertTrue(app.dirty)
+        # Opening a save closes the dialog, which showed the previous file.
+        self.assertTrue(app.load(SAVE_015))
+        self.assertFalse(win.winfo_exists())
+
+    def test_reports_are_picked_from_a_grouped_list(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        nav, book = app.reports_nav, app.reports_notebook
+        pages = {book.tab(t, "text"): t for t in book.tabs()}
+        groups = nav.get_children()
+        self.assertEqual([nav.item(g, "text") for g in groups], [g for g, _ in witpae_editor.REPORT_GROUPS])
+        listed = [nav.item(i, "text") for g in groups for i in nav.get_children(g)]
+        # Every page is listed exactly once, and none fell into an "Other" group.
+        self.assertEqual(sorted(listed), sorted(pages))
+        for group, names in witpae_editor.REPORT_GROUPS:
+            for name in names:
+                self.assertIn(name, pages)
+        # The notebook's tab row is hidden: its tabs have an empty layout (Tk reports it as a single "null" element).
+        self.assertEqual(book.cget("style"), "Pages.TNotebook")
+        self.assertEqual([e for e, _ in witpae_editor.ttk.Style().layout("Pages.TNotebook.Tab")], ["null"])
+        app.notebook.select(app.reports_tab)
+        self.root.update()
+        nav.selection_set(pages["Ship repair"])
+        self.root.update()
+        self.assertEqual(book.select(), pages["Ship repair"])
+        # Selecting a page from code (as jump links do) moves the list selection with it.
+        book.select(app.minefield_frame)
+        self.root.update()
+        self.assertEqual(nav.selection(), (str(app.minefield_frame),))
+        # A group heading opens its first report.
+        air = next(g for g in groups if nav.item(g, "text") == "Air")
+        nav.selection_set(air)
+        self.root.update()
+        self.assertEqual(book.select(), pages["Air group rest"])
+        self.assertEqual(nav.selection(), (pages["Air group rest"],))
+
     def test_pbem_save_cannot_be_saved_even_after_retitling(self):
         import tempfile
         from unittest import mock

@@ -9,8 +9,9 @@ bases. Python 3.8+, standard library only (tkinter for the GUI).
 
 File > Open defaults to `..\SAVE`. Pick a base, edit its fields, press Apply
 (edited rows are highlighted), then File > Save As. Saving over an existing
-file asks first and copies the old file to `<name>.bak`. The save title can
-also be edited (under 1000 bytes, latin-1).
+file asks first and copies the old file to `<name>.bak`. The open file's name is in the window title. The save title
+can also be edited (under 1000 bytes, latin-1) in File > Save properties, which also shows the full path and the
+key variant.
 
 PBEM games (title starting with `(PBEM)` when loaded) can be browsed, but saving them is
 refused, even after a retitle, because an edited copy would desynchronise the other player.
@@ -308,8 +309,11 @@ edits go through `airgroups.Leader`.
 
 ## Reports
 
-The Reports tab holds seventeen reports; only the bulk switch buttons of Air production edit the save. It
-shows the game date (section 0x01: day at 42, month at 44, two-digit year at 46,
+The Reports tab holds twenty reports, picked from a list on the left grouped as Game (Alerts, Inconsistencies,
+Victory points, Losses), Air (Air group rest, Air production, Engines, Aircraft comparison), Naval (Ship repair,
+Ship upgrades, Ship production, Ship class ratings, Minefields), Ground (LCU production, LCU targets, Withdrawals)
+and Economy (Industry, Factories, Raw materials, Spoilage); the "sub-tabs" below are these pages. Only the bulk
+switch buttons of Air production edit the save. It shows the game date (section 0x01: day at 42, month at 44, two-digit year at 46,
 all i16) and refreshes whenever the tab is shown, so edits made in the Bases tab
 are reflected. Double-click a row to jump to that base (Bases tab) or ship (Ships
 tab); the target tab's search and side filter are cleared if they hide the row.
