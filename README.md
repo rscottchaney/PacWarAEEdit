@@ -15,6 +15,12 @@ also be edited (under 1000 bytes, latin-1).
 PBEM games (title starting with `(PBEM)` when loaded) can be browsed, but saving them is
 refused, even after a retitle, because an edited copy would desynchronise the other player.
 
+Small and high-DPI screens: the window shrinks to fit the screen's work area at start-up. On the list and detail tabs
+(Bases, Aircraft, Ship Classes, Ships, Task Forces, Air Groups, Land Units, Leaders) the detail panel on the right
+scrolls (scrollbar or mouse wheel) when the window is too short for it, and the divider between the list and the panel
+can be dragged. The editor declares itself DPI aware on Windows, so 150% and 200% display scaling give a sharp window,
+with wider table columns and taller rows to match; the map and chart images are not scaled.
+
 Tests: `python -m unittest discover -s tests -v`
 
 ## Fields
