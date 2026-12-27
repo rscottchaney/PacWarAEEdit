@@ -199,6 +199,16 @@ UPGRADE_COLUMNS = [
 UPGRADE_COLUMN_BY_ID = {c[0]: c for c in UPGRADE_COLUMNS}
 UPGRADE_TEXT = {"date": lambda v: f"{v[1]}/{v[0]:02d}", "due": _due_text}
 # "Due within" choices: label -> months, None for all.
+APP_TITLE = "WitP:AE Base Editor"
+
+# The Reports list: group headings and the report pages under each, by their page names.
+REPORT_GROUPS = [
+    ("Game", ["Alerts", "Inconsistencies", "Victory points", "Losses"]),
+    ("Air", ["Air group rest", "Air production", "Engines", "Aircraft comparison"]),
+    ("Naval", ["Ship repair", "Ship upgrades", "Ship production", "Ship class ratings", "Minefields"]),
+    ("Ground", ["LCU production", "LCU targets", "Withdrawals"]),
+    ("Economy", ["Industry", "Factories", "Raw materials", "Spoilage"]),
+]
 UPGRADE_DUE = {"Now": 0, "1 month": 1, "3 months": 3, "6 months": 6, "12 months": 12, "All": None}
 
 
@@ -1124,7 +1134,7 @@ def _set_dpi_aware():
 class EditorApp:
     def __init__(self, root):
         self.root = root
-        root.title("WitP:AE Base Editor")
+        root.title(APP_TITLE)
         _fix_treeview_tag_colours()
         self.save = None
         self.path = None
@@ -1352,6 +1362,7 @@ class EditorApp:
         file_menu = tk.Menu(menu, tearoff=False)
         file_menu.add_command(label="Open...", command=self.open_dialog, accelerator="Ctrl+O")
         file_menu.add_command(label="Save As...", command=self.save_as, accelerator="Ctrl+S")
+        file_menu.add_command(label="Save properties...", command=self.show_properties)
         file_menu.add_separator()
         file_menu.add_command(label="Quit", command=self.quit)
         menu.add_cascade(label="File", menu=file_menu)
@@ -1360,15 +1371,38 @@ class EditorApp:
         self.root.bind("<Control-s>", lambda e: self.save_as())
 
     def _build_header(self):
-        head = ttk.Frame(self.root, padding=4)
-        head.pack(side="top", fill="x")
-        self.file_label = tk.StringVar(value="File: (none)")
-        ttk.Label(head, textvariable=self.file_label).grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(head, text="Save title:").grid(row=1, column=0, sticky="w")
+        # The file name goes in the window title; the save title and key variant live in File > Save properties,
+        # so every tab gets the two header lines back.
         self.title_var = tk.StringVar()
-        ttk.Entry(head, textvariable=self.title_var, width=50).grid(row=1, column=1, sticky="we", padx=4)
-        ttk.Button(head, text="Apply title", command=self.apply_title).grid(row=1, column=2)
-        head.columnconfigure(1, weight=1)
+        self.properties_window = None
+
+    def show_properties(self):
+        if self.save is None:
+            self.status.set("Open a save first")
+            return
+        if self.properties_window is not None and self.properties_window.winfo_exists():
+            self.properties_window.lift()
+            return
+        win = self.properties_window = tk.Toplevel(self.root)
+        win.title("Save properties")
+        win.transient(self.root)
+        box = ttk.Frame(win, padding=10)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text="File:").grid(row=0, column=0, sticky="w")
+        ttk.Label(box, text=self.path).grid(row=0, column=1, columnspan=2, sticky="w", padx=(6, 0))
+        ttk.Label(box, text="Key variant:").grid(row=1, column=0, sticky="w")
+        ttk.Label(box, text=str(self.save.variant)).grid(row=1, column=1, sticky="w", padx=(6, 0))
+        ttk.Label(box, text="Save title:").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        entry = ttk.Entry(box, textvariable=self.title_var, width=50)
+        entry.grid(row=2, column=1, columnspan=2, sticky="we", padx=(6, 0), pady=(6, 0))
+        buttons = ttk.Frame(box)
+        buttons.grid(row=3, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text="Apply title", command=self.apply_title).pack(side="left", padx=2)
+        ttk.Button(buttons, text="Close", command=win.destroy).pack(side="left", padx=2)
+        box.columnconfigure(1, weight=1)
+        entry.bind("<Return>", lambda e: self.apply_title())
+        win.bind("<Escape>", lambda e: win.destroy())
+        entry.focus_set()
 
     def _build_body(self):
         self.notebook = ttk.Notebook(self.root)
@@ -1454,10 +1488,20 @@ class EditorApp:
     def _build_reports_tab(self):
         tab = self.reports_tab = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(tab, text="Reports")
+        # A grouped list picks the report; the notebook keeps the pages but its tab row (20 tabs, wider than a
+        # small screen) is hidden.
+        nav = ttk.Frame(tab)
+        nav.pack(side="left", fill="y", padx=(0, 6))
         self.game_date_var = tk.StringVar(value="Game date: unknown")
-        ttk.Label(tab, textvariable=self.game_date_var).pack(side="top", anchor="w")
-        self.reports_notebook = ttk.Notebook(tab)
-        self.reports_notebook.pack(side="top", fill="both", expand=True, pady=(4, 0))
+        ttk.Label(nav, textvariable=self.game_date_var).pack(side="top", anchor="w", pady=(0, 4))
+        self.reports_nav = ttk.Treeview(nav, show="tree", selectmode="browse")
+        self.reports_nav.column("#0", width=170)
+        self.reports_nav.pack(side="top", fill="y", expand=True)
+        style = ttk.Style()
+        style.layout("Pages.TNotebook.Tab", [])
+        style.configure("Pages.TNotebook", borderwidth=0)
+        self.reports_notebook = ttk.Notebook(tab, style="Pages.TNotebook")
+        self.reports_notebook.pack(side="left", fill="both", expand=True)
 
         self._build_alerts_report()
         self._build_inconsistencies_report()
@@ -1517,9 +1561,48 @@ class EditorApp:
         self._build_minefield_report()
         self._build_victory_report()
 
+        self._build_reports_nav()
         # Bound last so the handlers never run before the lists exist.
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: self._reports_shown())
-        self.reports_notebook.bind("<<NotebookTabChanged>>", lambda e: self._reports_shown())
+        self.reports_notebook.bind("<<NotebookTabChanged>>", lambda e: (self._sync_reports_nav(),
+                                                                        self._reports_shown()))
+
+    def _build_reports_nav(self):
+        pages = {self.reports_notebook.tab(t, "text"): t for t in self.reports_notebook.tabs()}
+        listed = set()
+        for group, names in REPORT_GROUPS:
+            parent = self.reports_nav.insert("", "end", text=group, open=True)
+            for name in names:
+                self.reports_nav.insert(parent, "end", iid=pages[name], text=name)
+                listed.add(name)
+        # A report missing from REPORT_GROUPS still gets listed rather than becoming unreachable.
+        rest = [n for n in pages if n not in listed]
+        if rest:
+            parent = self.reports_nav.insert("", "end", text="Other", open=True)
+            for name in rest:
+                self.reports_nav.insert(parent, "end", iid=pages[name], text=name)
+        self.reports_nav.configure(height=len(pages) + len(REPORT_GROUPS) + (1 if rest else 0))
+        self.reports_nav.bind("<<TreeviewSelect>>", lambda e: self._reports_nav_selected())
+        self._sync_reports_nav()
+
+    def _reports_nav_selected(self):
+        sel = self.reports_nav.selection()
+        if not sel:
+            return
+        if self.reports_nav.parent(sel[0]) == "":
+            # A group heading: show its first report.
+            children = self.reports_nav.get_children(sel[0])
+            if children:
+                self.reports_nav.selection_set(children[0])
+            return
+        if self.reports_notebook.select() != sel[0]:
+            self.reports_notebook.select(sel[0])
+
+    def _sync_reports_nav(self):
+        page = self.reports_notebook.select()
+        if page and self.reports_nav.exists(page) and self.reports_nav.selection() != (page,):
+            self.reports_nav.selection_set(page)
+            self.reports_nav.see(page)
 
     def _build_production_report(self):
         prod = ttk.Frame(self.reports_notebook, padding=4)
@@ -3116,7 +3199,9 @@ class EditorApp:
         self.ldr_rows = {r.id: r for r in lrows}
         self.ldr_edited.clear()
         self.ldr_current = None
-        self.file_label.set(f"File: {os.path.basename(path)}    Key variant: {save.variant}")
+        self.root.title(f"{os.path.basename(path)} - {APP_TITLE}")
+        if self.properties_window is not None and self.properties_window.winfo_exists():
+            self.properties_window.destroy()  # it shows the previous file
         self.title_var.set(save.description)
         self.status.set(f"{path} - {len(blist)} bases, towns and minor places, {len(alist)} aircraft, {len(slist)} ship classes, {len(srlist)} ships, {len(glist)} air groups, {len(ulist)} land units"
                         + (" - PBEM game: saving is disabled" if self.pbem else ""))
