@@ -150,6 +150,18 @@ LEADER_COLUMNS = [
 LEADER_COLUMN_BY_ID = {c[0]: c for c in LEADER_COLUMNS}
 LEADER_COLUMN_INDEX = {c[0]: i for i, c in enumerate(LEADER_COLUMNS)}
 
+BACK_LIMIT = 50  # places Alt+Left can step back through
+
+# Double-click targets in the main lists: tree attribute -> (records attribute, {column id: EditorApp method that
+# takes the record and returns (kind, id) for EditorApp.goto, or None when the cell names nothing}).
+LIST_LINKS = {
+    "shiprec_tree": ("shiprecs", {"class": "_link_ship_class", "location": "_link_ship_location"}),
+    "tf_tree": ("taskforces", {"location": "_link_tf_location", "destination": "_link_tf_destination",
+                               "flagship": "_link_tf_flagship"}),
+    "group_tree": ("groups", {"aircraft": "_link_group_aircraft", "location": "_link_group_location"}),
+    "unit_tree": ("units", {"hq": "_link_unit_hq", "location": "_link_unit_location"}),
+}
+
 # Report rows are the namedtuples of witpae.reports. Over values, dates and due months sort
 # on the raw getter value and are shown through the *_TEXT formatters.
 SPOILAGE_COLUMNS = [
@@ -1183,6 +1195,7 @@ class EditorApp:
         self.tf_sort_reverse = False
         self.tf_current = None
         self.tf_info = {}
+        self.tf_info_labels = {}
         self.tf_ship_current = None
         self.tf_destinations = []
         self.tf_add_ships = []
@@ -1320,10 +1333,12 @@ class EditorApp:
         self.engine_sort_col = "size"
         self.engine_sort_reverse = True
         self.factory_model_ids = {}
+        self.back_stack = []
 
         self._build_menu()
         self._build_header()
         self._build_body()
+        self._build_links()
         self.status = tk.StringVar(value="No save loaded")
         self.status_label = ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w")
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -1519,6 +1534,7 @@ class EditorApp:
         self.root.config(menu=menu)
         self.root.bind("<Control-o>", lambda e: self.open_dialog())
         self.root.bind("<Control-s>", lambda e: self.save_as())
+        self.root.bind("<Alt-Left>", lambda e: self.go_back())
 
     def _build_header(self):
         # The file name goes in the window title; the save title and key variant live in File > Save properties,
@@ -2389,6 +2405,7 @@ class EditorApp:
         ttk.Button(buttons, text="History", command=self.show_aircraft_history).pack(side="left", padx=4)
         row += 1
         self.aircraft_info = {}
+        self.aircraft_info_labels = {}
         for name, label in (("type", "Type (read-only)"), ("nation", "Nation (read-only)"),
                             ("bitmap", "Picture number (read-only)"), ("upgrade", "Upgrade (read-only)"), ("engines", "Engines (read-only)"), ("gun", "Gun value (read-only)"),
                             ("endurance", "Endurance (calculated)"),
@@ -2397,7 +2414,8 @@ class EditorApp:
                             ("mods", "Maneuver mods (read-only)")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.aircraft_info[name] = tk.StringVar()
-            ttk.Label(right, textvariable=self.aircraft_info[name]).grid(row=row, column=1, sticky="w", padx=(8, 0))
+            self.aircraft_info_labels[name] = ttk.Label(right, textvariable=self.aircraft_info[name])
+            self.aircraft_info_labels[name].grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
         # The weapon lists sit in a second column beside the fields so the tab stays short enough for small screens.
         weapons = ttk.Frame(right)
@@ -2532,12 +2550,14 @@ class EditorApp:
         ttk.Button(buttons, text="Track on map", command=self.show_shiprec_track).pack(side="left", padx=4)
         row += 1
         self.shiprec_info = {}
+        self.shiprec_info_labels = {}
         for name, label in (("class", "Class (read-only)"), ("nation", "Nation (read-only)"),
                             ("base", "Current base (read-only)"), ("tf", "Task force (read-only)"),
                             ("arrival", "Days to arrival (read-only)")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.shiprec_info[name] = tk.StringVar()
-            ttk.Label(right, textvariable=self.shiprec_info[name]).grid(row=row, column=1, sticky="w", padx=(8, 0))
+            self.shiprec_info_labels[name] = ttk.Label(right, textvariable=self.shiprec_info[name])
+            self.shiprec_info_labels[name].grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
         move = ttk.LabelFrame(right, text="Move between task forces and ports", padding=4)
         move.grid(row=row, column=0, columnspan=2, sticky="we", pady=(4, 0))
@@ -2605,7 +2625,8 @@ class EditorApp:
                             ("side", "Side (read-only)")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.tf_info[name] = tk.StringVar()
-            ttk.Label(right, textvariable=self.tf_info[name]).grid(row=row, column=1, sticky="w", padx=(8, 0))
+            self.tf_info_labels[name] = ttk.Label(right, textvariable=self.tf_info[name])
+            self.tf_info_labels[name].grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
         orders = ttk.LabelFrame(right, text="Orders", padding=4)
         orders.grid(row=row, column=0, columnspan=2, sticky="we", pady=(4, 0))
@@ -2627,7 +2648,8 @@ class EditorApp:
             ttk.Button(orders, text="Set", command=command).grid(row=r, column=2, padx=2)
             self.tf_info[name] = tk.StringVar()
             ttk.Label(orders, text="now:").grid(row=r + 1, column=0, sticky="e")
-            ttk.Label(orders, textvariable=self.tf_info[name]).grid(row=r + 1, column=1, sticky="w", padx=2)
+            self.tf_info_labels[name] = ttk.Label(orders, textvariable=self.tf_info[name])
+            self.tf_info_labels[name].grid(row=r + 1, column=1, sticky="w", padx=2)
         ttk.Label(orders, text="Dest. filter:").grid(row=4, column=0, sticky="w")
         ttk.Entry(orders, textvariable=self.tf_dest_filter_var, width=20).grid(row=4, column=1, sticky="w", padx=2)
         row += 1
@@ -2743,13 +2765,15 @@ class EditorApp:
         ttk.Button(right, text="Apply", command=self.apply_group).grid(row=row, column=0, columnspan=2, pady=6)
         row += 1
         self.group_info = {}
+        self.group_info_labels = {}
         for name, label in (("aircraft", "Aircraft"), ("upgrade", "Upgrade to"), ("planes", "Aircraft total (read-only)"),
                             ("pilots", "Pilot count byte (read-only, meaning unclear)"), ("leader", "Commander (read-only)"),
                             ("formation", "Formation (read-only)"), ("parent", "Parent group (read-only)"),
                             ("return_as", "Returns as (read-only)"), ("location", "Location")):
             ttk.Label(right, text=label).grid(row=row, column=0, sticky="w", pady=1)
             self.group_info[name] = tk.StringVar()
-            ttk.Label(right, textvariable=self.group_info[name]).grid(row=row, column=1, sticky="w", padx=(8, 0))
+            self.group_info_labels[name] = ttk.Label(right, textvariable=self.group_info[name])
+            self.group_info_labels[name].grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
         # Planes and size changes sit in a second column beside the fields so the tab stays short enough for small
         # screens.
@@ -2949,7 +2973,8 @@ class EditorApp:
         holder = SimpleNamespace(box=box, name=tk.StringVar(value="(none)"), rank=tk.StringVar(), vars={},
                                  entries=[], button=None, current=None, suited=suited,
                                  suited_text=tk.StringVar())
-        ttk.Label(box, textvariable=holder.name).grid(row=0, column=0, columnspan=2, sticky="w", pady=pady)
+        holder.name_label = ttk.Label(box, textvariable=holder.name)
+        holder.name_label.grid(row=0, column=0, columnspan=2, sticky="w", pady=pady)
         ttk.Label(box, text="Rank").grid(row=0, column=2, sticky="w", padx=(0, 2), pady=pady)
         ttk.Label(box, textvariable=holder.rank).grid(row=0, column=3, sticky="w", pady=pady)
         # Same four-per-row grid as the pilot editor, below the name row.
@@ -3274,6 +3299,7 @@ class EditorApp:
             messagebox.showerror("Cannot open save", f"{path}\n\n{exc}")
             return False
         self.save, self.path = save, path
+        self.back_stack.clear()
         # Judged on the title as loaded, so retitling the save cannot lift the block.
         self.pbem = is_pbem(save)
         self.bases = {b.id: b for b in blist}
@@ -5314,15 +5340,33 @@ class EditorApp:
         if row is not None and row.kind:
             self._select_unit(row.kind, str(row.unit_id))
 
+    def _select_row(self, tab, tree, iid, filters, refresh, sub_tab=None):
+        """Show a row of a tab's main list, first resetting its filters (var, cleared value) if they hide the row.
+
+        Returns False, leaving the tabs alone, when the row cannot be shown."""
+        if not tree.exists(iid):
+            for var, value in filters:
+                var.set(value)
+            refresh()
+        if not tree.exists(iid):
+            return False
+        self.notebook.select(tab)
+        if sub_tab is not None:
+            self.groups_notebook.select(sub_tab)
+        tree.selection_set(iid)
+        tree.see(iid)
+        return True
+
     def _select_unit(self, kind, iid):
-        """Select an air group, ship, task force or land unit (a leaders.KIND_*) in its own tab."""
+        """Select an air group, ship, task force or land unit (a leaders.KIND_*) in its own tab; False if not shown."""
         if kind == leaders.KIND_AIR_GROUP:
             tab, tree = self.groups_tab, self.group_tree
-            filters = ((self.group_search_var, ""), (self.group_side_var, "All"))
+            filters = ((self.group_search_var, ""), (self.group_side_var, "All"), (self.group_active_var, False))
             refresh = self.refresh_group_list
         elif kind == leaders.KIND_SHIP:
             tab, tree = self.shiprec_tab, self.shiprec_tree
-            filters = ((self.shiprec_search_var, ""), (self.shiprec_side_var, "All"))
+            filters = ((self.shiprec_search_var, ""), (self.shiprec_side_var, "All"),
+                       (self.shiprec_active_var, False))
             refresh = self.refresh_shiprec_list
         elif kind == leaders.KIND_TF:
             tab, tree = self.tf_tab, self.tf_tree
@@ -5330,19 +5374,246 @@ class EditorApp:
             refresh = self.refresh_tf_list
         else:
             tab, tree = self.units_tab, self.unit_tree
-            filters = ((self.unit_search_var, ""), (self.unit_side_var, "All"))
+            filters = ((self.unit_search_var, ""), (self.unit_side_var, "All"), (self.unit_active_var, False))
             refresh = self.refresh_unit_list
-        if not tree.exists(iid):
-            for var, value in filters:
-                var.set(value)
-            refresh()
-        if not tree.exists(iid):
+        return self._select_row(tab, tree, iid, filters, refresh,
+                                self.groups_page if tab is self.groups_tab else None)
+
+    # ---- navigation between records ------------------------------------
+
+    # goto kind -> the leaders.KIND_* that _select_unit takes
+    _GOTO_UNIT_KINDS = {"air_group": leaders.KIND_AIR_GROUP, "ship": leaders.KIND_SHIP, "tf": leaders.KIND_TF,
+                        "land_unit": leaders.KIND_LCU}
+
+    def _goto_records(self, kind):
+        """The loaded records (a dict by id) of a goto kind, None for an unknown kind."""
+        return {"base": self.bases, "aircraft": self.aircraft, "ship_class": self.ships, "ship": self.shiprecs,
+                "tf": self.taskforces, "air_group": self.groups, "land_unit": self.units,
+                "leader": self.ldr_rows}.get(kind)
+
+    def _goto_target(self, kind, record_id):
+        """(kind, record_id) when goto could show it, else None."""
+        records = self._goto_records(kind)
+        if (records is None or not isinstance(record_id, int) or isinstance(record_id, bool) or not record_id
+                or record_id not in records):
+            return None
+        return kind, record_id
+
+    def _goto_name(self, kind, record_id):
+        record = self._goto_records(kind)[record_id]
+        return record.display_name if kind == "land_unit" else record.name
+
+    def _show_record(self, kind, record_id):
+        """Select a record in its own tab (no back-stack entry); False when there is no such row to show."""
+        if self._goto_target(kind, record_id) is None:
+            return False
+        iid = str(record_id)
+        if kind in self._GOTO_UNIT_KINDS:
+            return self._select_unit(self._GOTO_UNIT_KINDS[kind], iid)
+        if kind == "leader":
+            return self._select_leader(record_id)
+        if kind == "base":
+            return self._select_row(self.bases_tab, self.tree, iid,
+                                    ((self.search_var, ""), (self.side_var, "All")), self.refresh_list)
+        if kind == "aircraft":
+            return self._select_row(self.aircraft_tab, self.aircraft_tree, iid,
+                                    ((self.aircraft_search_var, ""),), self.refresh_aircraft_list)
+        return self._select_row(self.ships_tab, self.ship_tree, iid,
+                                ((self.ship_search_var, ""),), self.refresh_ship_list)
+
+    def _place_trees(self):
+        """Main tab (widget path) -> (goto kind, main list) for the tabs whose selected row goto can come back to."""
+        return {str(self.bases_tab): ("base", self.tree), str(self.aircraft_tab): ("aircraft", self.aircraft_tree),
+                str(self.ships_tab): ("ship_class", self.ship_tree), str(self.shiprec_tab): ("ship", self.shiprec_tree),
+                str(self.tf_tab): ("tf", self.tf_tree), str(self.groups_tab): ("air_group", self.group_tree),
+                str(self.units_tab): ("land_unit", self.unit_tree), str(self.leaders_tab): ("leader", self.ldr_tree)}
+
+    def _current_place(self):
+        """(main tab, sub-tab or None, goto kind or None, selected row id or None) of what is on screen."""
+        tab = self.notebook.select()
+        sub = self.groups_notebook.select() if tab == str(self.groups_tab) else None
+        kind, tree = self._place_trees().get(tab, (None, None))
+        if sub is not None and sub != str(self.groups_page):
+            kind = None  # the Pilot pool page has its own list
+        selected = tree.selection() if kind else ()
+        return tab, sub, kind, int(selected[0]) if selected else None
+
+    def goto(self, kind, record_id):
+        """Jump to a record in its own tab (kind: base, aircraft, ship_class, ship, tf, air_group, land_unit or
+        leader); Alt+Left goes back. Returns False, changing nothing, for an unknown id or a row that cannot be shown."""
+        if self._goto_target(kind, record_id) is None:
+            return False
+        place = self._current_place()
+        if not self._show_record(kind, record_id):
+            return False
+        if not self.back_stack or self.back_stack[-1] != place:
+            self.back_stack.append(place)
+            del self.back_stack[:-BACK_LIMIT]
+        self.status.set(f"Showing {self._goto_name(kind, record_id)} (Alt+Left to go back)")
+        return True
+
+    def go_back(self):
+        """Return to the place the last goto left, as far as the record is still listed."""
+        if not self.back_stack:
+            self.status.set("Nothing to go back to")
             return
-        self.notebook.select(tab)
-        if tab is self.groups_tab:
-            self.groups_notebook.select(self.groups_page)
-        tree.selection_set(iid)
-        tree.see(iid)
+        tab, sub, kind, record_id = self.back_stack.pop()
+        if kind is None or record_id is None or not self._show_record(kind, record_id):
+            self.notebook.select(tab)
+            if sub is not None:
+                self.groups_notebook.select(sub)
+        self.status.set(f"Back ({len(self.back_stack)} more with Alt+Left)")
+
+    def _link(self, kind, record_id):
+        return self._goto_target(kind, record_id)
+
+    # What each linked list cell and detail value points at; each takes the shown record.
+    def _link_ship_class(self, x):
+        return self._link("ship_class", x.class_id)
+
+    def _link_ship_location(self, x):
+        if x.base_id:
+            return self._link("base", x.base_id)
+        return self._link("tf", x.task_force)
+
+    def _link_tf_location(self, tf):
+        places = self.places_by_hex.get(tf.hex)
+        return self._link("base", places[0].id) if places else None
+
+    def _link_tf_destination(self, tf):
+        return self._link("base", tf.destination)
+
+    def _link_tf_home_port(self, tf):
+        return self._link("base", tf.home_port)
+
+    def _link_tf_flagship(self, tf):
+        return self._link("ship", tf.flagship)
+
+    def _link_group_aircraft(self, g):
+        return self._link("aircraft", g.aircraft_id)
+
+    def _link_group_upgrade(self, g):
+        return self._link("aircraft", g.upgrade_id)
+
+    def _link_group_location(self, g):
+        return self._link("base", g.location_id)
+
+    def _link_group_leader(self, g):
+        return self._link("leader", g.leader_id)
+
+    def _link_group_parent(self, g):
+        return self._link("air_group", g.parent_id)
+
+    def _link_group_return_as(self, g):
+        return self._link("air_group", g.return_as_id)
+
+    def _link_unit_hq(self, u):
+        return self._link("land_unit", u.hq_id) if u.hq_id != u.id else None
+
+    def _link_unit_location(self, u):
+        return self._link("base", u.location_id)
+
+    def _link_unit_leader(self, u):
+        return self._link("leader", u.leader_id)
+
+    def _link_aircraft_upgrade(self, a):
+        return self._link("aircraft", a.upgrade_id) if a.has_upgrade else None
+
+    def _build_links(self):
+        """Hand cursor and double-click on the linked cells of the main lists, and links in the detail panels."""
+        style = ttk.Style(self.root)
+        self._link_font = tkfont.nametofont("TkDefaultFont").copy()
+        self._link_font.configure(underline=True)
+        style.configure("Link.TLabel", foreground="#0645ad", font=self._link_font)
+        for tree_name, (records_name, columns) in LIST_LINKS.items():
+            tree = getattr(self, tree_name)
+            tree.bind("<Double-1>", lambda e, t=tree, r=records_name, c=columns: self._list_link_click(e, t, r, c),
+                      add="+")
+            # The Treeview class binding resets the cursor on every <Motion>, so these run after it, in their own tag.
+            tag = f"Links-{tree_name}"  # not a path, so no leading dot
+            tree.bindtags(tree.bindtags() + (tag,))
+            tree.bind_class(tag, "<Motion>",
+                            lambda e, t=tree, r=records_name, c=columns: self._list_link_hover(e, t, r, c))
+            tree.bind_class(tag, "<Leave>", lambda e, t=tree: t.configure(cursor=""))
+        self.tf_ship_tree.bind(
+            "<Double-1>", lambda e: self._follow(lambda: self._row_target(e, self.tf_ship_tree, "ship")), add="+")
+
+        ship = lambda: self.shiprecs.get(self.shiprec_current)
+        tf = lambda: self.taskforces.get(self.tf_current)
+        group = lambda: self.groups.get(self.group_current)
+        unit = lambda: self.units.get(self.unit_current)
+        aircraft_ = lambda: self.aircraft.get(self.aircraft_current)
+        for labels, vars_, name, record, link in (
+                (self.shiprec_info_labels, self.shiprec_info, "class", ship, self._link_ship_class),
+                (self.shiprec_info_labels, self.shiprec_info, "base",
+                 ship, lambda x: self._link("base", x.base_id)),
+                (self.shiprec_info_labels, self.shiprec_info, "tf", ship, lambda x: self._link("tf", x.task_force)),
+                (self.tf_info_labels, self.tf_info, "location", tf, self._link_tf_location),
+                (self.tf_info_labels, self.tf_info, "home_port", tf, self._link_tf_home_port),
+                (self.tf_info_labels, self.tf_info, "destination", tf, self._link_tf_destination),
+                (self.group_info_labels, self.group_info, "aircraft", group, self._link_group_aircraft),
+                (self.group_info_labels, self.group_info, "upgrade", group, self._link_group_upgrade),
+                (self.group_info_labels, self.group_info, "leader", group, self._link_group_leader),
+                (self.group_info_labels, self.group_info, "location", group, self._link_group_location),
+                (self.group_info_labels, self.group_info, "parent", group, self._link_group_parent),
+                (self.group_info_labels, self.group_info, "return_as", group, self._link_group_return_as),
+                (self.unit_info_labels, self.unit_info, "hq", unit, self._link_unit_hq),
+                (self.unit_info_labels, self.unit_info, "location", unit, self._link_unit_location),
+                (self.aircraft_info_labels, self.aircraft_info, "upgrade", aircraft_, self._link_aircraft_upgrade)):
+            self._make_link(labels[name], self._record_link(record, link), vars_[name])
+        for holder, record in ((self.group_leader, group), (self.unit_leader, unit)):
+            link = self._link_group_leader if holder is self.group_leader else self._link_unit_leader
+            self._make_link(holder.name_label, self._record_link(record, link), holder.name)
+
+    @staticmethod
+    def _record_link(record, link):
+        """A make_link target: link(record()) while a record is shown, else None."""
+        def target():
+            shown = record()
+            return link(shown) if shown is not None else None
+        return target
+
+    def _make_link(self, label, target, var):
+        """Make a read-only label a link: target() gives (kind, id) for goto or None.
+
+        The blue, underlined, hand-cursor look follows the target each time var is written, so it is always
+        the one the shown record gives."""
+        def look(*_args):
+            linked = target() is not None
+            label.configure(style="Link.TLabel" if linked else "TLabel", cursor="hand2" if linked else "")
+        var.trace_add("write", look)
+        label.bind("<Button-1>", lambda e: self._follow(target))
+
+    def _follow(self, target):
+        place = target()
+        if place is not None:
+            self.goto(*place)
+
+    def _row_target(self, event, tree, kind):
+        """(kind, id) for the row under the mouse, None between rows."""
+        iid = tree.identify_row(event.y)
+        return self._goto_target(kind, int(iid)) if iid else None
+
+    def _list_cell_target(self, event, tree, records_name, columns):
+        """The (kind, id) a main-list cell under the mouse points at, None for any other cell."""
+        if tree.identify_region(event.x, event.y) != "cell":
+            return None
+        iid = tree.identify_row(event.y)
+        column = tree.identify_column(event.x)
+        names = tree["columns"]
+        index = int(column[1:]) - 1
+        record = getattr(self, records_name).get(int(iid)) if iid else None
+        if record is None or not 0 <= index < len(names) or names[index] not in columns:
+            return None
+        return getattr(self, columns[names[index]])(record)
+
+    def _list_link_click(self, event, tree, records_name, columns):
+        self._follow(lambda: self._list_cell_target(event, tree, records_name, columns))
+
+    def _list_link_hover(self, event, tree, records_name, columns):
+        cursor = "hand2" if self._list_cell_target(event, tree, records_name, columns) else ""
+        if str(tree.cget("cursor")) != cursor:
+            tree.configure(cursor=cursor)
 
     # ---- reports -------------------------------------------------------
 
@@ -6144,18 +6415,10 @@ class EditorApp:
         self.status.set(f"Exchanged {g1.name} ({name1}) and {g2.name} ({name2}) (not yet saved)")
 
     def _select_leader(self, leader_id):
-        """Show a leader in the Leaders tab, clearing its filters when they hide him."""
-        iid = str(leader_id)
-        if not self.ldr_tree.exists(iid):
-            self.ldr_search_var.set("")
-            for var in self.ldr_filter_vars.values():
-                var.set("All")
-            self.refresh_ldr_list()
-        if not self.ldr_tree.exists(iid):
-            return
-        self.notebook.select(self.leaders_tab)
-        self.ldr_tree.selection_set(iid)
-        self.ldr_tree.see(iid)
+        """Show a leader in the Leaders tab, clearing its filters when they hide him; False if he is not listed."""
+        filters = [(self.ldr_search_var, ""), (self.ldr_active_var, False)]
+        filters += [(var, "All") for var in self.ldr_filter_vars.values()]
+        return self._select_row(self.leaders_tab, self.ldr_tree, str(leader_id), filters, self.refresh_ldr_list)
 
     def _industry_places_for(self, side_var, region_var):
         side = side_var.get()
