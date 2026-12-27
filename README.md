@@ -13,6 +13,11 @@ file asks first and copies the old file to `<name>.bak`. The open file's name is
 can also be edited (under 1000 bytes, latin-1) in File > Save properties, which also shows the full path and the
 key variant.
 
+In any record form, Enter in a field does the same as that form's Apply button. A field you have typed in but not
+applied turns yellow. The window title starts with `*` and shows how many records were changed since the last
+save, for example `*wpae059.pws (3 records changed)`. Save As, closing the window and opening another save warn
+about typed values that have not been applied.
+
 PBEM games (title starting with `(PBEM)` when loaded) can be browsed, but saving them is
 refused, even after a retitle, because an edited copy would desynchronise the other player.
 

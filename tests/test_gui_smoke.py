@@ -3590,6 +3590,216 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(tired.group.location_id, before)
         self.assertFalse(app.dirty)
 
+    # ---- Enter applies, pending fields, unsaved-change indicator ----
+
+    def _type(self, entry, text):
+        """Type into an entry the way a user does: focus it and send key events."""
+        self.root.deiconify()
+        self.root.update()
+        entry.focus_force()
+        self.root.update()
+        entry.icursor("end")
+        for ch in text:
+            entry.event_generate("<Key>", keysym=ch if ch.isalnum() else "plus")
+        self.root.update()
+
+    def _field_entry(self, app, name):
+        return app.field_entries[name]
+
+    def test_typing_tints_a_field_and_return_applies(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.tree.selection_set("584")
+        self.root.update()
+        entry = self._field_entry(app, "supply")
+        self.assertEqual(str(entry.cget("style")), "")
+        self.assertEqual(app.pending_count(), 0)
+        original = app.field_vars["supply"].get()
+        self._type(entry, "7")
+        self.assertEqual(app.field_vars["supply"].get(), original + "7")
+        self.assertEqual(str(entry.cget("style")), "Pending.TEntry")
+        self.assertEqual(app.pending_count(), 1)
+        # Restoring the original text clears the tint.
+        entry.event_generate("<Key>", keysym="BackSpace")
+        self.root.update()
+        self.assertEqual(app.field_vars["supply"].get(), original)
+        self.assertEqual(str(entry.cget("style")), "")
+        self.assertEqual(app.pending_count(), 0)
+        # Selecting another base writes the field from the program: not pending.
+        self._type(entry, "7")
+        self.assertEqual(app.pending_count(), 1)
+        app.tree.selection_set(next(i for i in app.tree.get_children() if i != "584"))
+        self.root.update()
+        self.assertEqual(str(entry.cget("style")), "")
+        self.assertEqual(app.pending_count(), 0)
+        # Return applies the form, marks the record edited and clears the tint.
+        app.tree.selection_set("584")
+        self.root.update()
+        app.field_vars["supply"].set("5")
+        self._type(entry, "1")
+        self.assertEqual(str(entry.cget("style")), "Pending.TEntry")
+        entry.focus_force()
+        entry.event_generate("<Return>")
+        self.root.update()
+        self.assertEqual(app.bases[584].get("supply"), 51)
+        self.assertIn(584, app.edited)
+        self.assertEqual(str(entry.cget("style")), "")
+        self.assertEqual(app.pending_count(), 0)
+
+    def test_return_in_a_plane_count_runs_apply_planes(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.group_tree.selection_set("4020")
+        self.root.update()
+        self.root.deiconify()
+        app.notebook.select(app.groups_tab)
+        self.root.update()
+        app.plane_vars["ready"].set("8")
+        app.plane_vars["maintenance"].set("5")
+        app.plane_vars["damaged"].set("6")
+        app.plane_vars["reserve"].set("1")
+        entry = app.plane_entries[0]
+        self.assertEqual(app._form_apply[str(app.plane_vars["ready"])], app.apply_planes)
+        self.assertEqual(app._form_apply[str(app.plane_total)], app.set_plane_total)
+        self.assertEqual(app._form_apply[str(next(iter(app.group_vars.values())))], app.apply_group)
+        entry.focus_force()
+        entry.event_generate("<Return>")
+        self.root.update()
+        g = app.groups[4020]
+        self.assertEqual((g.ready, g.maintenance, g.damaged, g.reserve), (8, 5, 6, 1))
+        self.assertIn(4020, app.groups_edited)
+
+    def test_bulk_amount_gets_return_but_is_never_pending(self):
+        # A bulk edit leaves its amount as typed, so tinting it would leave it yellow (and warn at Save As) forever.
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.notebook.select(app.groups_tab)
+        app.group_tree.selection_set("4020")
+        self.root.update()
+        entry = next(e for e in app._form_entries[str(app.fatigue_amount_var)])
+        app.fatigue_mode_var.set(next(m for m in app.fatigue_modes if m.startswith("Set")))
+        self._type(entry, "77")
+        self.assertEqual(str(entry.cget("style")), "")
+        self.assertEqual(app.pending_count(), 0)
+        before = [p.get("fatigue") for p in app.pilot_index.get(4020, [])]
+        entry.event_generate("<Return>")
+        self.root.update()
+        self.assertIn("Fatigue edit changed", app.status.get())
+        self.assertNotEqual([p.get("fatigue") for p in app.pilot_index.get(4020, [])], before)
+        self.assertEqual(app.pending_count(), 0)
+
+    def test_filter_boxes_are_not_tinted_and_return_does_not_apply(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.tree.selection_set("584")
+        self.root.update()
+        stack = [self.root]
+        entries = []
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if str(w.winfo_class()) == "TEntry" and str(w.cget("textvariable")) == str(app.search_var):
+                entries.append(w)
+        self.assertEqual(len(entries), 1)
+        search = entries[0]
+        self.assertNotIn(str(app.search_var), app._form_apply)
+        self.assertNotIn(str(app.tf_dest_filter_var), app._form_apply)
+        app.field_vars["supply"].set("5")
+        self._type(search, "x")
+        self.assertEqual(str(search.cget("style")), "")
+        self.assertEqual(app.pending_count(), 0)
+        search.event_generate("<Return>")
+        self.root.update()
+        self.assertNotIn(584, app.edited)
+        self.assertEqual(app.bases[584].get("supply"), 982531)
+
+    def test_title_shows_changed_record_count(self):
+        import tempfile
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertEqual(self.root.title(), witpae_editor.APP_TITLE)
+        self.assertTrue(app.load(SAVE_015))
+        name = os.path.basename(SAVE_015)
+        self.root.update()
+        self.assertEqual(self.root.title(), f"{name} - {witpae_editor.APP_TITLE}")
+        app.tree.selection_set("584")
+        self.root.update()
+        app.field_vars["supply"].set("5")
+        app.apply()
+        self.root.update()
+        self.assertEqual(self.root.title(), f"*{name} (1 record changed) - {witpae_editor.APP_TITLE}")
+        app.title_var.set("retitled")
+        app.edited.add(1)
+        app.apply_title()
+        self.root.update()
+        self.assertEqual(self.root.title(), f"*{name} (2 records changed) - {witpae_editor.APP_TITLE}")
+        app.edited.clear()
+        app.dirty = True
+        self.root.update()
+        self.assertEqual(self.root.title(), f"*{name} - {witpae_editor.APP_TITLE}")
+        app.edited.add(584)
+        app.dirty = True
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.pws")
+            with mock.patch.object(witpae_editor.filedialog, "asksaveasfilename", return_value=out):
+                app.save_as()
+            self.root.update()
+            self.assertTrue(os.path.exists(out))
+        self.assertFalse(app.dirty)
+        self.assertEqual(self.root.title(), f"{name} - {witpae_editor.APP_TITLE}")
+        app.dirty = True
+        self.root.update()
+        self.assertTrue(self.root.title().startswith("*"))
+        self.assertTrue(app.load(SAVE_015))
+        self.assertEqual(self.root.title(), f"{name} - {witpae_editor.APP_TITLE}")
+
+    def test_save_as_asks_about_pending_values(self):
+        import tempfile
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.tree.selection_set("584")
+        self.root.update()
+        self._type(self._field_entry(app, "supply"), "7")
+        self.assertEqual(app.pending_count(), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.pws")
+            with mock.patch.object(witpae_editor.messagebox, "askyesno", return_value=False) as ask, \
+                    mock.patch.object(witpae_editor.filedialog, "asksaveasfilename", return_value=out) as dialog:
+                app.save_as()
+            ask.assert_called_once()
+            self.assertIn("1 typed value", ask.call_args[0][1])
+            dialog.assert_not_called()
+            self.assertFalse(os.path.exists(out))
+            with mock.patch.object(witpae_editor.messagebox, "askyesno", return_value=True) as ask, \
+                    mock.patch.object(witpae_editor.filedialog, "asksaveasfilename", return_value=out):
+                app.save_as()
+            self.assertEqual(ask.call_count, 1)
+            self.assertTrue(os.path.exists(out))
+
+    def test_pending_values_count_as_unsaved_when_closing_or_opening(self):
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        with mock.patch.object(witpae_editor.messagebox, "askyesno", return_value=True) as ask:
+            self.assertTrue(app.confirm_discard())
+        ask.assert_not_called()
+        app.tree.selection_set("584")
+        self.root.update()
+        self._type(self._field_entry(app, "supply"), "7")
+        with mock.patch.object(witpae_editor.messagebox, "askyesno", return_value=False) as ask:
+            self.assertFalse(app.confirm_discard())
+            app.quit()
+        self.assertEqual(ask.call_count, 2)
+        self.assertTrue(self.root.winfo_exists())
+
 
 if __name__ == "__main__":
     unittest.main()

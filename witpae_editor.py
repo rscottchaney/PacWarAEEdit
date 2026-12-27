@@ -1140,6 +1140,9 @@ class EditorApp:
         self.path = None
         self.bases = {}
         self.edited = set()
+        self._title_job = None
+        self._typing_job = None
+        self._dirty = False
         self.dirty = False
         self.pbem = False
         self.sort_col = "id"
@@ -1327,6 +1330,153 @@ class EditorApp:
         # Packed last so it is built after the tabs, but ahead of the notebook so a short window clips tabs, not this.
         self.status_label.pack(side="bottom", fill="x", before=self.notebook)
         self._scale_for_dpi()
+        self._register_forms()
+
+    # The sets that hold the records edited since the load; their size is the title's count.
+    _EDITED_SETS = ("edited", "aircraft_edited", "ships_edited", "shiprecs_edited", "tfs_edited", "groups_edited",
+                    "ldr_edited", "pools_edited", "units_edited")
+
+    @property
+    def dirty(self):
+        return self._dirty
+
+    @dirty.setter
+    def dirty(self, value):
+        self._dirty = value
+        # Deferred: callers usually add to an edited set just after (or before) setting this.
+        if self._title_job is None:
+            self._title_job = self._after_idle(self._update_title)
+
+    def _after_idle(self, func):
+        """root.after_idle that does nothing if the window is gone by then (it would be "invalid command name")."""
+        def run():
+            self.root.deletecommand(name)
+            func()
+        name = self.root.register(run)
+        return self.root.tk.call("after", "idle", f"if {{[winfo exists {self.root}]}} {{{name}}}")
+
+    def _update_title(self):
+        self._title_job = None
+        title = f"{os.path.basename(self.path)} - {APP_TITLE}" if self.path else APP_TITLE
+        if self._dirty and self.path:
+            count = sum(len(getattr(self, name)) for name in self._EDITED_SETS)
+            changed = f" ({count} record{'' if count == 1 else 's'} changed)" if count else ""
+            title = f"*{os.path.basename(self.path)}{changed} - {APP_TITLE}"
+        self.root.title(title)
+
+    # ---- typed but not applied -----------------------------------------
+
+    def _register_forms(self):
+        """Bind Return to each record form's Apply and tint its entries while they hold typed, unapplied text.
+
+        Only the entries bound to a variable listed here are touched, so search boxes and other filters are not."""
+        style = ttk.Style(self.root)
+        # The vista theme ignores fieldbackground on TEntry, so the pending look is built on the default theme's field.
+        if "Pending.field" not in style.element_names():
+            style.element_create("Pending.field", "from", "default")
+        style.layout("Pending.TEntry", [("Pending.field", {"sticky": "nswe", "border": "1", "children": [
+            ("Entry.padding", {"sticky": "nswe", "children": [("Entry.textarea", {"sticky": "nswe"})]})]})])
+        style.configure("Pending.TEntry", fieldbackground="#fff2b3", foreground="black", padding=(2, 1),
+                        bordercolor="#c8a400", lightcolor="#fff2b3", darkcolor="#c8a400")
+        schedule = [var for pair in self.schedule_vars for var in pair]
+        forms = [
+            (self.apply, self.field_vars.values()),
+            (self.apply_factory, (self.factory_size_var, self.factory_damage_var)),
+            (self.apply_aircraft, self.aircraft_vars.values()),
+            (self.apply_ship, self.ship_vars.values()),
+            (self.apply_ship_weapon, self.ship_weapon_vars.values()),
+            (self.apply_shiprec, self.shiprec_vars.values()),
+            (self.apply_shiprec_weapon, self.shiprec_weapon_vars.values()),
+            (self.apply_group, self.group_vars.values()),
+            (self.apply_planes, self.plane_vars.values()),
+            (self.set_plane_total, (self.plane_total,)),
+            (self.apply_schedule, schedule),
+            (self.apply_pilot, self.pilot_vars.values()),
+            (self.apply_bulk_pilots, (self.bulk_amount_var,)),
+            (self.apply_bulk_fatigue, (self.fatigue_amount_var,)),
+            (self.apply_leader, self.group_leader.vars.values()),
+            (self.apply_unit, self.unit_vars.values()),
+            (self.apply_unit_equipment, self.unit_equipment_vars.values()),
+            (self.apply_unit_leader, self.unit_leader.vars.values()),
+            (self.apply_ldr, self.ldr_vars.values()),
+            (self.apply_pool, self.pool_vars.values()),
+            (self.set_political_points, self.vp_political_vars.values()),
+        ]
+        self._form_apply = {}  # str(variable) -> the form's Apply
+        self._form_baseline = {}  # str(variable) -> the text the program last put in it
+        self._form_entries = {}  # str(variable) -> its entries
+        self._form_typing = set()  # variables whose entry is handling an editing key right now
+        self._form_pending = set()  # variables whose text differs from the baseline
+        variables = {}
+        for apply, group in forms:
+            for var in group:
+                key = str(var)
+                self._form_apply[key] = apply
+                self._form_baseline[key] = var.get()
+                self._form_entries[key] = []
+                variables[key] = var
+        stack = [self.root]
+        while stack:
+            widget = stack.pop()
+            stack.extend(widget.winfo_children())
+            if not isinstance(widget, ttk.Entry) or isinstance(widget, (ttk.Combobox, ttk.Spinbox)):
+                continue
+            key = str(widget.cget("textvariable"))
+            if key in self._form_apply:
+                self._form_entries[key].append(widget)
+                self._bind_form_entry(widget, key)
+        # The bulk edit amounts say how much to change, not a value of the shown record: a bulk edit leaves them as
+        # typed, so they get Return but are never tinted or counted as unapplied.
+        untinted = {str(self.bulk_amount_var), str(self.fatigue_amount_var)}
+        for key, var in variables.items():
+            if key not in untinted:
+                var.trace_add("write", lambda *args, key=key, var=var: self._form_written(key, var))
+
+    def _bind_form_entry(self, entry, key):
+        apply = self._form_apply[key]
+
+        def submit(event):
+            apply()
+            return "break"
+        for sequence in ("<Return>", "<KP_Enter>"):
+            entry.bind(sequence, submit)
+        # Instance bindings run before the class binding that changes the text, so the write trace sees the marker.
+        entry.bind("<Key>", lambda e: self._form_typing_key(key, e), add="+")
+        for sequence in ("<<Paste>>", "<<Cut>>", "<<Clear>>"):
+            entry.bind(sequence, lambda e: self._form_typing_key(key, None), add="+")
+
+    def _form_typing_key(self, key, event):
+        if event is not None:
+            char = event.char
+            editing = (len(char) == 1 and char >= " " and char != "\x7f") or event.keysym in ("BackSpace", "Delete") \
+                or (bool(event.state & 4) and event.keysym.lower() in ("v", "x"))
+            if not editing:
+                return
+        self._form_typing.add(key)
+        if self._typing_job is None:
+            self._typing_job = self._after_idle(self._form_typing_done)
+
+    def _form_typing_done(self):
+        self._typing_job = None
+        self._form_typing.clear()
+
+    def _form_written(self, key, var):
+        text = var.get()
+        if key in self._form_typing:
+            pending = text != self._form_baseline[key]
+        else:
+            self._form_baseline[key] = text
+            pending = False
+        if pending:
+            self._form_pending.add(key)
+        else:
+            self._form_pending.discard(key)
+        for entry in self._form_entries[key]:
+            entry.configure(style="Pending.TEntry" if pending else "")
+
+    def pending_count(self):
+        """How many form fields hold typed text that was never applied."""
+        return len(self._form_pending)
 
     def _scale_for_dpi(self):
         """Pixel sizes do not follow Tk's scaling; widen the tables and heighten their rows on a high-DPI screen."""
@@ -3199,7 +3349,7 @@ class EditorApp:
         self.ldr_rows = {r.id: r for r in lrows}
         self.ldr_edited.clear()
         self.ldr_current = None
-        self.root.title(f"{os.path.basename(path)} - {APP_TITLE}")
+        self._update_title()
         if self.properties_window is not None and self.properties_window.winfo_exists():
             self.properties_window.destroy()  # it shows the previous file
         self.title_var.set(save.description)
@@ -3231,9 +3381,13 @@ class EditorApp:
         return True
 
     def confirm_discard(self):
-        if not self.dirty:
+        pending = self.pending_count()
+        if not self.dirty and not pending:
             return True
-        return messagebox.askyesno("Unsaved changes", "There are unsaved changes. Discard them?")
+        text = "There are unsaved changes. Discard them?"
+        if pending:
+            text = f"{text}\n\n{pending} typed value{'s have' if pending != 1 else ' has'} not been applied."
+        return messagebox.askyesno("Unsaved changes", text)
 
     def quit(self):
         if self.confirm_discard():
@@ -7335,6 +7489,11 @@ class EditorApp:
             messagebox.showerror("Save refused", "This is a PBEM game. Saving an edited copy would desynchronise "
                                  "the other player, so PBEM saves are never written.")
             return
+        pending = self.pending_count()
+        if pending and not messagebox.askyesno(
+                "Unapplied values", f"{pending} typed value{'s have' if pending != 1 else ' has'} not been applied "
+                                    "and will not be saved. Save anyway?"):
+            return
         # A typed but unapplied title would otherwise be silently dropped.
         if self.title_var.get() != self.save.description:
             try:
@@ -7358,6 +7517,7 @@ class EditorApp:
             messagebox.showerror("Save failed", str(exc))
             return
         self.dirty = False
+        self._update_title()
         self.status.set(f"Saved {path}" + (f" (backup: {backup})" if backup else ""))
 
 
