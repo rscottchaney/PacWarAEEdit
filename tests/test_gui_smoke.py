@@ -432,7 +432,7 @@ class GuiSmokeTests(unittest.TestCase):
             self.assertEqual(col_b["picture"].cget("text"), "")
         else:
             self.assertIn("No picture", app.aircraft_picture.cget("text"))
-        self.assertEqual(app.aircraft_info["upgrade"].get(), "604 A6M2 Sen Baku (unverified)")
+        self.assertEqual(app.aircraft_info["upgrade"].get(), "604 A6M2 Sen Baku")
         # "Compare as" sends the Aircraft tab's model to a column.
         app.compare_aircraft(0)
         self.assertEqual(col_a["model"].get(), "A6M2 Zero (#603), IJN")
@@ -1286,10 +1286,10 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertIn("short", app.tree.item("327", "tags"))  # Pescadores 568 of 1531
         self.assertIn("short", app.tree.item("1088", "tags"))  # Chengchow (town) 943 of 1037
         self.assertNotIn("short", app.tree.item("584", "tags"))
-        self.assertEqual(app.tree.set("327", "supply"), "568 / 1531")
-        self.assertEqual(app.tree.set("584", "supply"), "982531")
+        self.assertEqual(app.tree.set("327", "supply"), "568 / 1,531")
+        self.assertEqual(app.tree.set("584", "supply"), "982,531")
         app.sort_by("supply")  # still sorts on the number, not the "have / required" text
-        order = [int(app.tree.set(i, "supply").split(" /")[0]) for i in app.tree.get_children()]
+        order = [int(app.tree.set(i, "supply").split(" /")[0].replace(",", "")) for i in app.tree.get_children()]
         self.assertEqual(order, sorted(order))
         app.tree.selection_set("327")
         self.root.update()
@@ -1297,7 +1297,7 @@ class GuiSmokeTests(unittest.TestCase):
         app.apply()
         self.root.update()
         self.assertEqual(app.tree.item("327", "tags"), ("edited",))
-        self.assertEqual(app.tree.set("327", "supply"), "2000")
+        self.assertEqual(app.tree.set("327", "supply"), "2,000")
 
     def test_active_only_hides_the_dimmed_rows(self):
         import witpae_editor
@@ -4105,6 +4105,149 @@ class GuiSmokeTests(unittest.TestCase):
         for record_id in ids:
             app.goto("base", record_id)
         self.assertEqual(len(app.back_stack), witpae_editor_limit())
+
+    # ---- polish: labels, tooltip, placeholders, shortcuts --------------
+
+    def _all_labels(self, widget):
+        from tkinter import ttk
+        found = [widget] if isinstance(widget, ttk.Label) else []
+        for child in widget.winfo_children():
+            found.extend(self._all_labels(child))
+        return found
+
+    def test_detail_labels_have_no_read_only_suffix_and_dagger_has_a_tooltip(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        for tab in (app.bases_tab, app.aircraft_tab, app.ships_tab, app.shiprec_tab, app.tf_tab, app.groups_tab,
+                    app.units_tab, app.leaders_tab):
+            for label in self._all_labels(tab):
+                text = str(label.cget("text"))
+                self.assertNotIn("(read-only", text)
+                self.assertNotIn("(unverified", text)
+        daggers = [l for l in self._all_labels(app.bases_tab) if str(l.cget("text")).endswith(" †")]
+        self.assertTrue(daggers)
+        label = daggers[0]
+        tip = label.tooltip
+        self.assertEqual(tip.text, "Not yet checked in the game")
+        self.assertIsNone(tip.window)
+        tip.show()
+        self.assertIsNotNone(tip.window)
+        self.assertEqual(tip.window.winfo_children()[0].cget("text"), "Not yet checked in the game")
+        other = daggers[1] if len(daggers) > 1 else app.aircraft_info_labels["upgrade"]
+        first = tip.window
+        witpae_editor.Tooltip(other, "x").show()  # a second tooltip replaces the first: one window at a time
+        self.assertIsNone(tip.window)
+        self.assertFalse(first.winfo_exists())
+        witpae_editor.Tooltip._open.hide()
+        self.assertIsNone(witpae_editor.Tooltip._open)
+        self.assertIn("†", " ".join(str(l.cget("text")) for l in self._all_labels(app.leaders_tab)))
+
+    def test_air_rest_note_is_short_with_a_help_button(self):
+        from unittest import mock
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertEqual(app.rest_note_label.cget("text"), witpae_editor.REST_SHORT_NOTE)
+        self.assertLess(len(witpae_editor.REST_SHORT_NOTE), 200)
+        self.assertEqual(str(app.rest_help_button.cget("text")), "?")
+        with mock.patch.object(witpae_editor.messagebox, "showinfo") as showinfo:
+            app.rest_help_button.invoke()
+        showinfo.assert_called_once_with("Air group rest", witpae_editor.REST_NOTE)
+
+    def test_bases_big_numbers_have_separators_and_sort_numerically(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        self.assertGreaterEqual(app.bases[584].get("supply"), 10000)
+        columns = [c[0] for c in witpae_editor.COLUMNS]
+        row = app.tree.item("584", "values")
+        text = row[columns.index("supply")]
+        self.assertIn(f"{app.bases[584].get('supply'):,}", text)
+        self.assertIn(",", text)
+        if app.bases[584].supply_short:
+            self.assertIn(f"{app.bases[584].get('supply_required'):,}", text)
+        fuel = app.bases[584].get("fuel")
+        self.assertEqual(row[columns.index("fuel")], f"{fuel:,}")
+        app.sort_col = None
+        app.sort_by("supply")
+        app.sort_reverse = False
+        app.refresh_list()
+        values = [app.bases[int(i)].get("supply") for i in app.tree.get_children()]
+        self.assertEqual(values, sorted(values))
+        self.assertGreater(len({len(str(v)) for v in values}), 2)
+
+    def test_empty_detail_panels_show_a_placeholder(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        self.root.update()
+        panel = self._panel_of(app.field_entries["supply"])
+        label = panel.canvas._placeholder
+        self.assertEqual(label.winfo_manager(), "place")
+        self.assertIn("Select a base", label.cget("text"))
+        app.tree.selection_set("584")
+        self.root.update()
+        self.assertEqual(label.winfo_manager(), "")
+        app.show_detail(None)
+        self.assertEqual(label.winfo_manager(), "place")
+        # Every other panel starts with a "(select ...)" title and so its message; the pilot pool box too.
+        for title in (app.aircraft_title, app.ship_title, app.shiprec_title, app.tf_title, app.group_title,
+                      app.unit_title, app.ldr_title, app.pool_title):
+            self.assertTrue(title.get().startswith("(select"))
+        app.ship_title.set("Some ship")
+        app.ship_title.set("(select a ship class)")
+        app.pool_title.set("Some nation")
+        app.pool_title.set("(select a nation)")
+        self.root.update_idletasks()
+        self.assertLessEqual(self.root.winfo_reqheight(), 1150)
+
+    def test_ctrl_f_ctrl_digits_and_esc(self):
+        import witpae_editor
+        app = self._linked_app()
+        app.notebook.select(app.bases_tab)
+        self.assertEqual(str(app.focus_search().cget("textvariable")), str(app.search_var))
+        app.notebook.select(app.groups_tab)
+        app.groups_notebook.select(app.groups_page)
+        self.assertEqual(str(app.focus_search().cget("textvariable")), str(app.group_search_var))
+        app.notebook.select(app.tf_tab)
+        self.assertEqual(str(app.focus_search().cget("textvariable")), str(app.tf_search_var))
+        # Synthetic key events depend on which window holds the keyboard focus (flaky in a long run), so check the
+        # bindings exist and call the method they run.
+        for number in range(1, 10):
+            self.assertTrue(self.root.bind(f"<Control-Key-{number}>"))
+        app.select_tab_number(3)
+        self.root.update()
+        self.assertEqual(app.notebook.select(), str(app.ships_tab))
+        app.select_tab_number(1)
+        self.root.update()
+        self.assertEqual(app.notebook.select(), str(app.bases_tab))
+        app.tree.selection_set("584")
+        self.root.update()
+        entry = self._field_entry(app, "supply")
+        original = app.field_vars["supply"].get()
+        self._type(entry, "7")
+        self.assertEqual(app.pending_count(), 1)
+        entry.focus_force()
+        entry.event_generate("<Escape>")
+        self.root.update()
+        self.assertEqual(app.field_vars["supply"].get(), original)
+        self.assertEqual(app.pending_count(), 0)
+        self.assertEqual(str(entry.cget("style")), "")
+
+    def test_aircraft_active_only_hides_dimmed_rows(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        dimmed = [i for i in app.aircraft_tree.get_children() if "pending" in app.aircraft_tree.item(i, "tags")]
+        self.assertTrue(dimmed)
+        total = len(app.aircraft_tree.get_children())
+        app.aircraft_active_var.set(True)
+        app.refresh_aircraft_list()
+        shown = app.aircraft_tree.get_children()
+        self.assertEqual(len(shown), total - len(dimmed))
+        self.assertFalse(set(shown) & set(dimmed))
+        self.assertTrue(app.goto("aircraft", int(dimmed[0])))
+        self.assertFalse(app.aircraft_active_var.get())
+        self.assertTrue(app.aircraft_tree.exists(dimmed[0]))
 
 
 def witpae_editor_limit():

@@ -17,6 +17,14 @@ In any record form, Enter in a field does the same as that form's Apply button. 
 applied turns yellow. The window title starts with `*` and shows how many records were changed since the last
 save, for example `*wpae059.pws (3 records changed)`. Save As, closing the window and opening another save warn
 about typed values that have not been applied.
+Esc in a field of a record form puts every typed, unapplied field of that form back to its text.
+
+Shortcuts: Ctrl+O open, Ctrl+S save as, Alt+Left back, Ctrl+F focus the search box of the page on show (Reports and
+Air Groups: of the visible sub-page, when it has one), Ctrl+1 to Ctrl+9 the first nine tabs (Bases to Reports). A
+dagger (†) after a detail panel label marks a field that has not yet been checked in the game; hover it for the note.
+Fields the editor cannot change are shown as plain text or greyed entries. A detail panel with nothing selected
+shows a grey "Select ..." message. The Aircraft list has an Active only box too: it hides the models dimmed because
+they are not yet available at the game date. Big supply and fuel amounts in the Bases list have thousands separators.
 
 Following references: a blue, underlined value in a detail panel (hand cursor) and a linked cell in a list
 (hand cursor too) jump to the record it names, in its own tab, when you click the value or double-click the cell.
