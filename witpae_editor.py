@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from witpae import (aircraft, airgroups, airproduction, alerts, bases, chart, combat, events, factories, history, inconsistencies, industry, intel, landunits, lcuproduction, lcutargets, leaders, losses, mapview, minefields,
+from witpae import (aircraft, airgroups, airproduction, airrest, alerts, bases, chart, combat, events, factories, history, inconsistencies, industry, intel, landunits, lcuproduction, lcutargets, leaders, losses, mapview, minefields,
                     pilotpool, planeart, regions, reports, shipproduction, shipratings, shiprecords, shiprepair, ships,
                     taskforces, victory, withdrawals)
 from witpae.container import SaveFile, SaveFormatError
@@ -98,9 +98,10 @@ GROUP_COLUMNS = [
     ("name", "Name", 170, False, lambda g: g.name),
     ("aircraft", "Aircraft", 120, False, lambda g: g.aircraft_name),
     ("planes", "Planes", 55, True, lambda g: g.planes),
-    # Active pilots from the pilot table; the group's own count byte disagrees for many groups.
+    # Joined pilots (active, delay 0) from the pilot table, as the game lists them; the group's own count byte
+    # disagrees for many groups.
     ("pilots", "Pilots", 50, True, lambda g: g.active_pilots),
-    # Planes without an active pilot; negative when the group has spare pilots.
+    # Planes without a joined pilot; negative when the group has spare pilots.
     ("gap", "Gap", 45, True, lambda g: g.planes - g.active_pilots),
     # Manual 16.2 first rule only (own base); blank when not at a base or town.
     ("repl", "Base repl", 65, False, lambda g: {True: "Yes", False: "No", None: ""}[g.base_takes_replacements]),
@@ -692,6 +693,43 @@ WD_NOTE = (
     "withdraws them on the day, so they never show as overdue. \"Due within\" sets the window of the Due status. "
     "Double-click a row to open the unit or group.")
 
+
+def _rest_pct(v):
+    return f"{v:.1f}"
+
+
+# Shared by both trees of the Air group rest report; the candidate tree has no Exp column.
+REST_COLUMNS = [
+    ("id", "ID", 50, True, lambda r: r.group.id),
+    ("name", "Group", 200, False, lambda r: r.group.name),
+    ("aircraft", "Aircraft", 120, False, lambda r: r.aircraft_name),
+    ("type", "Type", 110, False, lambda r: r.type_label),
+    ("nation", "Air force", 80, False, lambda r: r.nation),
+    ("location", "Location", 120, False, lambda r: r.location_name),
+    # Filled in per tired group by refresh_rest_candidates.
+    ("away", "Hexes away", 75, True, lambda r: 0),
+    ("planes", "Planes", 55, True, lambda r: r.planes),
+    ("pilots", "Pilots", 50, True, lambda r: r.pilots),
+    ("fatigue", "Fatigue", 60, True, lambda r: r.fatigue),
+    ("exp", "Exp", 45, True, lambda r: r.experience),
+    ("train", "Train %", 55, True, lambda r: r.train),
+    ("rest", "Rest %", 55, True, lambda r: r.rest),
+    ("enemy", "Enemy hexes", 80, True, lambda r: "-" if r.enemy_distance is None else r.enemy_distance),
+]
+REST_CANDIDATE_COLUMNS = [c for c in REST_COLUMNS if c[0] != "exp"]
+REST_TOP_COLUMNS = [c for c in REST_COLUMNS if c[0] != "away"]
+REST_LEFT = ("name", "aircraft", "type", "nation", "location")
+REST_NOTE = (
+    "The 25 most fatigued arrived, land based air groups of the side. Fatigue and Exp are averages over the joined "
+    "pilots (active, delay 0), as in the game; groups without joined pilots are left out. Enemy hexes is the straight "
+    "line distance to the nearest enemy base or town. Select a group to list replacements of the same role family "
+    "(fighters, attack, level bombers, maritime, recon, transport; most aircraft type codes are guesses) at another "
+    "place, with fatigue up to Max fatigue and at least Min distance hexes from the enemy, ordered: same air force (the "
+    "nation of the aircraft) first, then nearest to the tired group (Hexes away), then groups standing down (Train % + "
+    "Rest % of 50 or more), then the same aircraft type, then the least tired. "
+    "Exchange locations swaps the two groups' locations like a move. Political points, HQs and airfield size are not "
+    "checked; level bombers and maritime groups going to a smaller airfield are warned about. Not verified in the "
+    "game yet. Double-click a row to open the group.")
 
 
 def _shortest_text(v):
@@ -1294,6 +1332,7 @@ class EditorApp:
         self._build_alerts_report()
         self._build_inconsistencies_report()
         self._build_withdrawals_report()
+        self._build_air_rest_report()
         spoil = ttk.Frame(self.reports_notebook, padding=4)
         self.reports_notebook.add(spoil, text="Spoilage")
         bar = ttk.Frame(spoil)
@@ -1840,6 +1879,43 @@ class EditorApp:
                                          self.open_wd)
         self.wd_tree.tag_configure("overdue", foreground="red")
         self.wd_tree.tag_configure("due", foreground="#b35900")
+
+    def _build_air_rest_report(self):
+        rep = self.rest_frame = ttk.Frame(self.reports_notebook, padding=4)
+        self.reports_notebook.add(rep, text="Air group rest")
+        self.rest_rows, self.rest_top, self.rest_by_id = [], [], {}
+        bar = ttk.Frame(rep)
+        bar.pack(side="top", fill="x")
+        self.rest_side_var = tk.StringVar(value="Allied")
+        self._report_combo(bar, "Side:", self.rest_side_var, ["Allied", "Japanese"], self.refresh_air_rest, 9)
+        self.rest_count = tk.StringVar()
+        ttk.Label(bar, textvariable=self.rest_count).pack(side="left", padx=8)
+        ttk.Label(rep, text=REST_NOTE, wraplength=1100, justify="left").pack(side="top", anchor="w", pady=(4, 0))
+        top = ttk.Frame(rep)
+        top.pack(side="top", fill="both", expand=True, pady=(4, 0))
+        self.rest_tree = self._report_tree(top, REST_TOP_COLUMNS, lambda c: None, REST_LEFT, self.open_rest_group)
+        self.rest_tree.configure(height=8)
+        self.rest_tree.bind("<<TreeviewSelect>>", lambda e: self.refresh_rest_candidates())
+        bar = ttk.Frame(rep)
+        bar.pack(side="top", fill="x", pady=(6, 0))
+        self.rest_max_fatigue_var = tk.StringVar(value=str(airrest.DEFAULT_MAX_FATIGUE))
+        self.rest_min_distance_var = tk.StringVar(value=str(airrest.DEFAULT_MIN_DISTANCE))
+        for text, var in (("Max fatigue", self.rest_max_fatigue_var), ("Min distance", self.rest_min_distance_var)):
+            ttk.Label(bar, text=text).pack(side="left")
+            entry = ttk.Entry(bar, textvariable=var, width=5)
+            entry.pack(side="left", padx=(4, 8))
+            entry.bind("<Return>", lambda e: self.refresh_rest_candidates())
+        ttk.Button(bar, text="Apply", command=self.refresh_rest_candidates).pack(side="left", padx=(0, 8))
+        self.rest_exchange_button = ttk.Button(bar, text="Exchange locations", command=self.exchange_rest_groups)
+        self.rest_exchange_button.pack(side="left", padx=(0, 8))
+        self.rest_candidate_count = tk.StringVar(value="Select a fatigued group to list replacements")
+        ttk.Label(bar, textvariable=self.rest_candidate_count).pack(side="left", padx=8)
+        bottom = ttk.Frame(rep)
+        bottom.pack(side="top", fill="both", expand=True, pady=(4, 0))
+        self.rest_candidate_tree = self._report_tree(bottom, REST_CANDIDATE_COLUMNS, lambda c: None, REST_LEFT,
+                                                     self.open_rest_candidate)
+        self.rest_candidate_tree.configure(height=8)
+        self.rest_candidates = {}
 
     def _build_victory_report(self):
         rep = ttk.Frame(self.reports_notebook, padding=4)
@@ -2454,7 +2530,8 @@ class EditorApp:
     def _build_pilots(self, parent):
         box = ttk.LabelFrame(parent, text="Pilots", padding=4)
         box.pack(side="top", fill="x")
-        cols = [("id", "ID", 50), ("name", "Name", 100), ("status", "Status", 60), ("experience", "Exp", 35),
+        cols = [("id", "ID", 50), ("name", "Name", 100), ("status", "Status", 60), ("delay", "Delay", 40), ("kills", "Kills", 35),
+                ("experience", "Exp", 35),
                 ("fatigue", "Fat", 35)] + [
             ("skill_" + n.lower(), n, 38) for n in airgroups.SKILLS]
         self.pilot_tree = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings",
@@ -2462,6 +2539,8 @@ class EditorApp:
         for cid, heading, width in cols:
             self.pilot_tree.heading(cid, text=heading)
             self.pilot_tree.column(cid, width=width, anchor="w" if cid == "name" else "e")
+        # Pilots that have not joined the group yet (delay > 0) are dimmed.
+        self.pilot_tree.tag_configure("pending", foreground="gray55")
         self.pilot_tree.pack(side="top", fill="x")
         self.pilot_tree.bind("<<TreeviewSelect>>", lambda e: self.on_pilot_select())
         # Bulk edit sits to the right of the single-pilot editor so the tab stays short.
@@ -2885,7 +2964,7 @@ class EditorApp:
         self.groups = {g.id: g for g in glist}
         self.pilot_index = pindex
         for g in glist:
-            g.active_pilots = sum(1 for p in pindex.get(g.id, []) if p.status == 1)
+            g.active_pilots = sum(1 for p in pindex.get(g.id, []) if p.joined)
         self.groups_edited.clear()
         self.group_current = None
         self.pilot_current = None
@@ -4249,8 +4328,8 @@ class EditorApp:
         self.pilot_tree.delete(*self.pilot_tree.get_children())
         if g is not None:
             for p in self.pilot_index.get(g.id, []):
-                self.pilot_tree.insert("", "end", iid=str(p.id), values=[p.id, p.name, p.status_label] + [
-                    p.get(f.name) for f in airgroups.PILOT_FIELDS])
+                self.pilot_tree.insert("", "end", iid=str(p.id), values=[p.id, p.name, p.status_label, p.delay, p.kills] + [
+                    p.get(f.name) for f in airgroups.PILOT_FIELDS], tags=() if p.delay == 0 else ("pending",))
         # Keep the selection (a pilot id belongs to one group, so another group's rows never match).
         selected = [i for i in previous if self.pilot_tree.exists(i)] if g is not None else []
         if selected:
@@ -4283,19 +4362,19 @@ class EditorApp:
             self.pilot_vars[f.name].set(str(pilot.get(f.name)))
 
     def _bulk_pilots(self):
-        """Selected pilots of the current group, else all its active pilots."""
+        """Selected pilots of the current group, else all its joined pilots (delayed ones are left alone)."""
         pilots = self.pilot_index.get(self.group_current, []) if self.group_current is not None else []
         selected = {int(i) for i in self.pilot_tree.selection()}
         if selected:
             return [p for p in pilots if p.id in selected]
-        return [p for p in pilots if p.status == 1]
+        return [p for p in pilots if p.joined]
 
     def _update_bulk_scope(self):
         count = len(self._bulk_pilots())
         if self.pilot_tree.selection():
             self.bulk_scope.set(f"{count} selected pilot{'s' if count != 1 else ''}")
         else:
-            self.bulk_scope.set(f"all {count} active pilot{'s' if count != 1 else ''}")
+            self.bulk_scope.set(f"all {count} joined pilot{'s' if count != 1 else ''}")
 
     def apply_bulk_pilots(self):
         if self.group_current is None:
@@ -4954,6 +5033,7 @@ class EditorApp:
         self.refresh_alerts()
         self.refresh_inconsistencies()
         self.refresh_withdrawals()
+        self.refresh_air_rest()
 
     @staticmethod
     def _report_values(columns, texts, row):
@@ -5617,6 +5697,103 @@ class EditorApp:
             self._select_land_unit(str(row.id))
         else:
             self._select_unit(leaders.KIND_AIR_GROUP, str(row.id))
+
+    def refresh_air_rest(self):
+        """Recompute the fatigued list for the chosen side; the replacement list follows the selection."""
+        if self.save is None:
+            return
+        try:
+            self.rest_rows = airrest.build_rows(self.save, self.rest_side_var.get(), self.pilot_index,
+                                                list(self.groups.values()), list(self.places_by_id.values()))
+        except (SaveFormatError, IndexError, struct.error):
+            self.rest_rows = []
+        self.rest_by_id = {r.group.id: r for r in self.rest_rows}
+        self.rest_top = airrest.most_fatigued(self.rest_rows)
+        previous = self.rest_tree.selection()
+        self.rest_tree.delete(*self.rest_tree.get_children())
+        texts = {"fatigue": _rest_pct, "exp": _rest_pct}
+        for r in self.rest_top:
+            self.rest_tree.insert("", "end", iid=str(r.group.id),
+                                  values=self._report_values(REST_TOP_COLUMNS, texts, r))
+        self.rest_count.set(f"{len(self.rest_top)} of {len(self.rest_rows)} eligible groups with joined pilots")
+        keep = [i for i in previous if self.rest_tree.exists(i)]
+        if keep:
+            self.rest_tree.selection_set(keep)
+        self.refresh_rest_candidates()
+
+    def _rest_selected(self):
+        sel = self.rest_tree.selection()
+        return self.rest_by_id.get(int(sel[0])) if sel else None
+
+    def refresh_rest_candidates(self):
+        tree = self.rest_candidate_tree
+        tree.delete(*tree.get_children())
+        self.rest_candidates = {}
+        tired = self._rest_selected()
+        if tired is None:
+            self.rest_candidate_count.set("Select a fatigued group to list replacements")
+            return
+        try:
+            max_fatigue = int(self.rest_max_fatigue_var.get().strip())
+            min_distance = int(self.rest_min_distance_var.get().strip())
+        except ValueError:
+            self.rest_candidate_count.set("Max fatigue and Min distance must be whole numbers")
+            return
+        found = airrest.candidates(self.rest_rows, tired, max_fatigue, min_distance)
+        ids = [c[0] for c in REST_CANDIDATE_COLUMNS]
+        for r in found:
+            texts = {"fatigue": _rest_pct, "away": lambda _v, r=r: airrest.hexes_away(r, tired)}
+            values = self._report_values(REST_CANDIDATE_COLUMNS, texts, r)
+            for column, same in (("type", r.type_id == tired.type_id), ("nation", r.nation_id == tired.nation_id)):
+                if same:
+                    values[ids.index(column)] += " (same)"
+            self.rest_candidates[str(r.group.id)] = r
+            tree.insert("", "end", iid=str(r.group.id), values=values)
+        self.rest_candidate_count.set(f"{len(found)} replacement{'' if len(found) == 1 else 's'} for {tired.group.name}")
+
+    def open_rest_group(self):
+        row = self._rest_selected()
+        if row is not None:
+            self._select_unit(leaders.KIND_AIR_GROUP, str(row.group.id))
+
+    def open_rest_candidate(self):
+        sel = self.rest_candidate_tree.selection()
+        if sel:
+            self._select_unit(leaders.KIND_AIR_GROUP, sel[0])
+
+    def exchange_rest_groups(self):
+        tired = self._rest_selected()
+        sel = self.rest_candidate_tree.selection()
+        if tired is None or not sel:
+            messagebox.showerror("Cannot exchange", "Select a fatigued group and a replacement first.")
+            return
+        g1, g2 = tired.group, self.rest_candidates[sel[0]].group
+        try:
+            airrest.check_exchange(g1, g2)
+        except ValueError as exc:
+            messagebox.showerror("Cannot exchange", str(exc))
+            return
+        text = (f"Exchange the locations of\n{g1.name}: {g1.location_name} -> {g2.location_name}\n"
+                f"{g2.name}: {g2.location_name} -> {g1.location_name}")
+        warnings = airrest.exchange_warnings(g1, g2)
+        if warnings:
+            text += "\n\nWarning:\n" + "\n".join(warnings)
+        if not messagebox.askyesno("Exchange locations", text):
+            return
+        name1, name2 = g1.location_name, g2.location_name
+        try:
+            airrest.exchange_locations(g1, g2)
+        except ValueError as exc:
+            messagebox.showerror("Cannot exchange", str(exc))
+            return
+        self.groups_edited.update((g1.id, g2.id))
+        self.dirty = True
+        self._map_data_changed()
+        self.refresh_group_list()
+        if self.group_current in (g1.id, g2.id):
+            self.show_group(self.groups[self.group_current])
+        self.refresh_air_rest()
+        self.status.set(f"Exchanged {g1.name} ({name1}) and {g2.name} ({name2}) (not yet saved)")
 
     def _select_leader(self, leader_id):
         """Show a leader in the Leaders tab, clearing its filters when they hide him."""
