@@ -18,6 +18,15 @@ applied turns yellow. The window title starts with `*` and shows how many record
 save, for example `*wpae059.pws (3 records changed)`. Save As, closing the window and opening another save warn
 about typed values that have not been applied.
 
+Following references: a blue, underlined value in a detail panel (hand cursor) and a linked cell in a list
+(hand cursor too) jump to the record it names, in its own tab, when you click the value or double-click the cell.
+Alt+Left goes back to where you were, up to 50 jumps. Linked list cells: Ships (Class, Location), Task Forces
+(Location when in port, Destination, Flagship), Air Groups (Aircraft, Location) and Land Units (HQ, Location). Linked
+detail values: ship Class, Current base and Task force; task force Location, Home port, Destination and its ship
+list (double-click); air group Aircraft, Upgrade to, Commander, Location, Parent group and Returns as; land unit HQ,
+Location and Commander; the air group and land unit commander names; aircraft Upgrade. A jump clears a search, side
+or Active only filter only when it hides the record.
+
 PBEM games (title starting with `(PBEM)` when loaded) can be browsed, but saving them is
 refused, even after a retitle, because an edited copy would desynchronise the other player.
 

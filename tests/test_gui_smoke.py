@@ -3800,6 +3800,317 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(ask.call_count, 2)
         self.assertTrue(self.root.winfo_exists())
 
+    # ---- links between records ------------------------------------------
+
+    def _linked_app(self):
+        """An app with the sample save loaded in a visible window, so list cells have coordinates."""
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        self.root.deiconify()
+        self.root.update()
+        return app
+
+    def _double_click(self, app, tree, iid, column):
+        """Double-click a cell of a list: select its tab first so the tree is on screen."""
+        tab = {app.group_tree: app.groups_tab, app.shiprec_tree: app.shiprec_tab, app.tf_tree: app.tf_tab,
+               app.unit_tree: app.units_tab, app.ldr_tree: app.leaders_tab}[tree]
+        app.notebook.select(tab)
+        self.root.update()
+        tree.see(iid)
+        self.root.update()
+        x, y, w, h = tree.bbox(iid, column)
+        self._click_twice(tree, x + w // 2, y + h // 2)
+        return x + w // 2, y + h // 2
+
+    def _click_twice(self, widget, x, y):
+        # event_generate refuses <Double-1>; two quick clicks make Tk detect one.
+        for _ in range(2):
+            widget.event_generate("<ButtonPress-1>", x=x, y=y)
+            widget.event_generate("<ButtonRelease-1>", x=x, y=y)
+        self.root.update()
+
+    def test_goto_selects_the_tab_and_row_of_each_kind(self):
+        app = self._linked_app()
+        for kind, record_id, tab, tree, shown in (
+                ("base", 584, app.bases_tab, app.tree, lambda: app.current),
+                ("aircraft", 23, app.aircraft_tab, app.aircraft_tree, lambda: app.aircraft_current),
+                ("ship_class", 5, app.ships_tab, app.ship_tree, lambda: app.ship_current),
+                ("ship", 2, app.shiprec_tab, app.shiprec_tree, lambda: app.shiprec_current),
+                ("tf", 14001, app.tf_tab, app.tf_tree, lambda: app.tf_current),
+                ("air_group", 1, app.groups_tab, app.group_tree, lambda: app.group_current),
+                ("land_unit", 6, app.units_tab, app.unit_tree, lambda: app.unit_current),
+                ("leader", 27730, app.leaders_tab, app.ldr_tree, lambda: app.ldr_current)):
+            with self.subTest(kind=kind):
+                self.assertTrue(app.goto(kind, record_id))
+                self.root.update()
+                self.assertEqual(app.notebook.select(), str(tab))
+                self.assertEqual(tree.selection(), (str(record_id),))
+                self.assertEqual(shown(), record_id)
+        app.goto("air_group", 1)
+        app.groups_notebook.select(app.pool_page)
+        self.assertTrue(app.goto("air_group", 3))
+        self.assertEqual(app.groups_notebook.select(), str(app.groups_page))
+        self.assertIn("Alt+Left", app.status.get())
+
+    def test_goto_clears_the_filters_that_hide_the_row(self):
+        app = self._linked_app()
+        for kind, record_id, filters, tree in (
+                ("base", 584, [(app.search_var, "zzz")], app.tree),
+                ("aircraft", 23, [(app.aircraft_search_var, "zzz")], app.aircraft_tree),
+                ("ship_class", 5, [(app.ship_search_var, "zzz")], app.ship_tree),
+                ("ship", 2, [(app.shiprec_search_var, "zzz"), (app.shiprec_side_var, "Allied")], app.shiprec_tree),
+                ("tf", 14001, [(app.tf_search_var, "zzz")], app.tf_tree),
+                ("air_group", 1, [(app.group_search_var, "zzz"), (app.group_side_var, "Japanese")], app.group_tree),
+                ("land_unit", 6, [(app.unit_search_var, "zzz")], app.unit_tree),
+                ("leader", 27730, [(app.ldr_search_var, "zzz"), (app.ldr_filter_vars["side"], "Allied")],
+                 app.ldr_tree)):
+            with self.subTest(kind=kind):
+                for var, value in filters:
+                    var.set(value)
+                self.root.update()
+                self.assertFalse(tree.exists(str(record_id)))
+                self.assertTrue(app.goto(kind, record_id))
+                self.assertEqual(tree.selection(), (str(record_id),))
+                for var, _value in filters:
+                    self.assertIn(var.get(), ("", "All"))
+
+    def test_goto_clears_active_only_when_it_hides_the_row(self):
+        app = self._linked_app()
+        pending_group = next(g for g in app.groups.values() if not g.arrived)
+        pending_ship = next(x for x in app.shiprecs.values() if not x.arrived)
+        pending_unit = next(u for u in app.units.values() if not u.arrived)
+        pending_leader = next(r for r in app.ldr_rows.values() if r.delay > 0)
+        for kind, record_id, var, tree in (
+                ("air_group", pending_group.id, app.group_active_var, app.group_tree),
+                ("ship", pending_ship.id, app.shiprec_active_var, app.shiprec_tree),
+                ("land_unit", pending_unit.id, app.unit_active_var, app.unit_tree),
+                ("leader", pending_leader.id, app.ldr_active_var, app.ldr_tree)):
+            with self.subTest(kind=kind):
+                var.set(True)
+                tree_command = {"air_group": app.refresh_group_list, "ship": app.refresh_shiprec_list,
+                                "land_unit": app.refresh_unit_list, "leader": app.refresh_ldr_list}[kind]
+                tree_command()
+                self.assertFalse(tree.exists(str(record_id)))
+                self.assertTrue(app.goto(kind, record_id))
+                self.assertFalse(var.get())
+                self.assertEqual(tree.selection(), (str(record_id),))
+        # A row the filter does not hide leaves the checkbox alone.
+        active = next(g for g in app.groups.values() if g.arrived)
+        app.group_active_var.set(True)
+        app.refresh_group_list()
+        self.assertTrue(app.goto("air_group", active.id))
+        self.assertTrue(app.group_active_var.get())
+
+    def test_goto_an_unknown_record_does_nothing(self):
+        app = self._linked_app()
+        app.notebook.select(app.aircraft_tab)
+        app.search_var.set("pearl")
+        app.status.set("before")
+        for kind, record_id in (("base", 99999), ("base", 0), ("base", None), ("aircraft", 99999), ("ship", 99999),
+                                ("tf", 1), ("leader", 0), ("air_group", -3), ("land_unit", "x"), ("nonsense", 1)):
+            with self.subTest(kind=kind, record_id=record_id):
+                self.assertFalse(app.goto(kind, record_id))
+        self.assertEqual(app.notebook.select(), str(app.aircraft_tab))
+        self.assertEqual(app.search_var.get(), "pearl")
+        self.assertEqual(app.status.get(), "before")
+        self.assertEqual(app.back_stack, [])
+
+    def test_double_click_on_a_linked_cell_jumps_and_other_cells_do_nothing(self):
+        app = self._linked_app()
+        group = app.groups[1]
+        app.group_search_var.set("")
+        x, y = self._double_click(app, app.group_tree, "1", "location")
+        self.assertEqual(app.notebook.select(), str(app.bases_tab))
+        self.assertEqual(app.tree.selection(), (str(group.location_id),))
+        self._double_click(app, app.group_tree, "1", "aircraft")
+        self.assertEqual(app.notebook.select(), str(app.aircraft_tab))
+        self.assertEqual(app.aircraft_tree.selection(), (str(group.aircraft_id),))
+        app.notebook.select(app.groups_tab)
+        self.root.update()
+        app.back_stack.clear()
+        self._double_click(app, app.group_tree, "1", "morale")
+        self.assertEqual(app.notebook.select(), str(app.groups_tab))
+        self.assertEqual(app.back_stack, [])
+        # The heading is not a cell.
+        self._click_twice(app.group_tree, x, 2)
+        self.assertEqual(app.notebook.select(), str(app.groups_tab))
+
+    def test_hand_cursor_over_linked_cells_only(self):
+        app = self._linked_app()
+        app.notebook.select(app.groups_tab)
+        self.root.update()
+        tree = app.group_tree
+        tree.see("1")
+        self.root.update()
+        for column, cursor in (("location", "hand2"), ("aircraft", "hand2"), ("morale", "")):
+            x, y, w, h = tree.bbox("1", column)
+            tree.event_generate("<Motion>", x=x + w // 2, y=y + h // 2)
+            self.root.update()
+            self.assertEqual(str(tree.cget("cursor")), cursor, column)
+        tree.event_generate("<Leave>")
+        self.assertEqual(str(tree.cget("cursor")), "")
+
+    def test_ship_location_in_a_task_force_jumps_to_the_task_force(self):
+        app = self._linked_app()
+        ship = app.shiprecs[2]
+        self.assertEqual((ship.base_id, ship.task_force), (0, 14001))
+        self._double_click(app, app.shiprec_tree, "2", "location")
+        self.assertEqual(app.notebook.select(), str(app.tf_tab))
+        self.assertEqual(app.tf_tree.selection(), ("14001",))
+        docked = next(x for x in app.shiprecs.values() if x.arrived and x.base_id and not x.task_force)
+        app.shiprec_search_var.set("")
+        self._double_click(app, app.shiprec_tree, str(docked.id), "location")
+        self.assertEqual(app.notebook.select(), str(app.bases_tab))
+        self.assertEqual(app.tree.selection(), (str(docked.base_id),))
+        self._double_click(app, app.shiprec_tree, str(docked.id), "class")
+        self.assertEqual(app.notebook.select(), str(app.ships_tab))
+        self.assertEqual(app.ship_tree.selection(), (str(docked.class_id),))
+
+    def test_task_force_cells_and_ship_list_link_on(self):
+        app = self._linked_app()
+        tf = app.taskforces[14001]
+        self._double_click(app, app.tf_tree, "14001", "flagship")
+        self.assertEqual(app.notebook.select(), str(app.shiprec_tab))
+        self.assertEqual(app.shiprec_tree.selection(), (str(tf.flagship),))
+        app.goto("tf", 14001)
+        self.root.update()
+        app.tf_ship_tree.see("3")
+        x, y, w, h = app.tf_ship_tree.bbox("3", "name")
+        self._click_twice(app.tf_ship_tree, x + 5, y + h // 2)
+        self.assertEqual(app.notebook.select(), str(app.shiprec_tab))
+        self.assertEqual(app.shiprec_tree.selection(), ("3",))
+
+    def test_land_unit_cells_link_to_the_hq_and_the_base(self):
+        app = self._linked_app()
+        unit = app.units[6]
+        self._double_click(app, app.unit_tree, "6", "hq")
+        self.assertEqual(app.notebook.select(), str(app.units_tab))
+        self.assertEqual(app.unit_tree.selection(), (str(unit.hq_id),))
+        self._double_click(app, app.unit_tree, "6", "location")
+        self.assertEqual(app.notebook.select(), str(app.bases_tab))
+        self.assertEqual(app.tree.selection(), (str(unit.location_id),))
+
+    def test_detail_links_jump_and_a_link_without_a_target_does_nothing(self):
+        app = self._linked_app()
+        app.goto("air_group", 1)
+        self.root.update()
+        label = app.group_leader.name_label
+        self.assertEqual(str(label.cget("style")), "Link.TLabel")
+        self.assertEqual(str(label.cget("cursor")), "hand2")
+        label.event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(app.notebook.select(), str(app.leaders_tab))
+        self.assertEqual(app.ldr_tree.selection(), ("27730",))
+        # A group with no commander: plain look, nothing happens.
+        app.goto("air_group", 12)
+        self.root.update()
+        self.assertEqual(app.group_leader.name.get(), "(none)")
+        self.assertEqual(str(label.cget("style")), "TLabel")
+        self.assertEqual(str(label.cget("cursor")), "")
+        stack = list(app.back_stack)
+        label.event_generate("<Button-1>")
+        app.group_info_labels["leader"].event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(app.notebook.select(), str(app.groups_tab))
+        self.assertEqual(app.back_stack, stack)
+
+    def test_detail_links_cover_the_named_records(self):
+        app = self._linked_app()
+        group = app.groups[3]
+        app.goto("air_group", 3)
+        self.root.update()
+        for name, kind, record_id in (("aircraft", "aircraft", group.aircraft_id),
+                                      ("upgrade", "aircraft", group.upgrade_id),
+                                      ("location", "base", group.location_id),
+                                      ("leader", "leader", group.leader_id)):
+            with self.subTest(name=name):
+                self.assertEqual(str(app.group_info_labels[name].cget("style")), "Link.TLabel")
+                app.goto("air_group", 3)
+                app.group_info_labels[name].event_generate("<Button-1>")
+                self.root.update()
+                tab = {"aircraft": app.aircraft_tab, "base": app.bases_tab, "leader": app.leaders_tab}[kind]
+                self.assertEqual(app.notebook.select(), str(tab))
+        child = next(g for g in app.groups.values() if g.parent_id in app.groups)
+        app.goto("air_group", child.id)
+        self.root.update()
+        app.group_info_labels["parent"].event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(app.group_tree.selection(), (str(child.parent_id),))
+        app.goto("land_unit", 6)
+        self.root.update()
+        self.assertEqual(str(app.unit_info_labels["hq"].cget("style")), "Link.TLabel")
+        self.assertEqual(str(app.unit_leader.name_label.cget("style")), "Link.TLabel")
+        app.unit_leader.name_label.event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(app.ldr_tree.selection(), (str(app.units[6].leader_id),))
+        app.goto("ship", 2)
+        self.root.update()
+        for name in ("class", "tf"):
+            self.assertEqual(str(app.shiprec_info_labels[name].cget("style")), "Link.TLabel", name)
+        self.assertEqual(str(app.shiprec_info_labels["base"].cget("style")), "TLabel")
+        app.shiprec_info_labels["tf"].event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(app.tf_tree.selection(), ("14001",))
+        for name in ("location", "home_port", "destination"):
+            app.goto("tf", 14001)
+            self.root.update()
+            tf = app.taskforces[14001]
+            expected = {"location": app._link_tf_location(tf), "home_port": app._link_tf_home_port(tf),
+                        "destination": app._link_tf_destination(tf)}[name]
+            self.assertEqual(str(app.tf_info_labels[name].cget("style")), "Link.TLabel" if expected else "TLabel", name)
+        upgrading = next(a for a in app.aircraft.values() if a.has_upgrade and a.upgrade_id in app.aircraft)
+        app.goto("aircraft", upgrading.id)
+        self.root.update()
+        self.assertEqual(str(app.aircraft_info_labels["upgrade"].cget("style")), "Link.TLabel")
+        app.aircraft_info_labels["upgrade"].event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(app.aircraft_tree.selection(), (str(upgrading.upgrade_id),))
+
+    def test_alt_left_goes_back_through_the_places_jumped_from(self):
+        app = self._linked_app()
+        app.notebook.select(app.groups_tab)
+        app.group_tree.selection_set("3")
+        self.root.update()
+        self.assertTrue(app.goto("base", 584))
+        self.root.update()
+        self.assertTrue(app.goto("leader", 27730))
+        self.root.update()
+        self.assertEqual(len(app.back_stack), 2)
+        # Alt+Left is bound on the window; synthetic key events depend on which window has the keyboard focus (flaky
+        # when another window holds it), so the steps call the bound method directly.
+        self.assertTrue(self.root.bind("<Alt-Left>"))
+        app.go_back()
+        self.root.update()
+        self.assertEqual(app.notebook.select(), str(app.bases_tab))
+        self.assertEqual(app.tree.selection(), ("584",))
+        app.go_back()
+        self.root.update()
+        self.assertEqual(app.notebook.select(), str(app.groups_tab))
+        self.assertEqual(app.group_tree.selection(), ("3",))
+        self.assertEqual(app.groups_notebook.select(), str(app.groups_page))
+        app.go_back()
+        self.assertEqual(app.status.get(), "Nothing to go back to")
+        self.assertEqual(app.notebook.select(), str(app.groups_tab))
+
+    def test_back_returns_to_the_pilot_pool_page_and_the_stack_is_capped(self):
+        app = self._linked_app()
+        app.notebook.select(app.groups_tab)
+        app.groups_notebook.select(app.pool_page)
+        app.goto("base", 584)
+        app.go_back()
+        self.assertEqual(app.notebook.select(), str(app.groups_tab))
+        self.assertEqual(app.groups_notebook.select(), str(app.pool_page))
+        ids = sorted(app.bases)[:witpae_editor_limit() + 5]
+        for record_id in ids:
+            app.goto("base", record_id)
+        self.assertEqual(len(app.back_stack), witpae_editor_limit())
+
+
+def witpae_editor_limit():
+    import witpae_editor
+    return witpae_editor.BACK_LIMIT
+
 
 if __name__ == "__main__":
     unittest.main()
