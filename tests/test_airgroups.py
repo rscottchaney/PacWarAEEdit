@@ -744,6 +744,173 @@ class AirGroupTests(unittest.TestCase):
     def japanese_group(self):
         return next(g.id for g in self.groups.values() if g.side == "Japanese")
 
+    # ---- individual planes (group 4020 has maintenance and damaged planes, group 3 only ready and reserve) ----
+
+    def all_bytes(self):
+        return {s.sid: bytes(s.data) for s in self.sf.sections}
+
+    def test_plane_list_order_and_fields(self):
+        g = self.groups[4020]
+        planes = g.plane_list()
+        self.assertEqual(len(planes), 20)
+        raw = self.sf[airgroups.PLANE_SECTION].data
+        for p in planes:
+            pos = p.id * airgroups.PLANE_RECORD_SIZE
+            self.assertEqual((p.status, p.damage, p.delay, p.fatigue), (raw[pos + 160], raw[pos + 161], raw[pos + 162], raw[pos + 185]))
+        needing = [p for p in planes if p.status in (4, 1)]
+        self.assertEqual(planes[:len(needing)], needing)
+        self.assertEqual(len(needing), 9)
+        delays = [p.delay for p in needing]
+        self.assertEqual(delays, sorted(delays, reverse=True))
+        chain = g._plane_chain(raw, len(raw) // airgroups.PLANE_RECORD_SIZE)
+        self.assertEqual([p.id for p in planes[len(needing):]], [i for i in reversed(chain) if i not in {p.id for p in needing}])
+        self.assertEqual([p.status_label for p in planes[:2]], ["Damaged", "Maintenance"])
+        self.assertEqual(planes[-1].status_label, "Ready")
+
+    def test_plane_list_of_ready_only_group_and_status_labels(self):
+        planes = self.groups[3].plane_list()
+        self.assertEqual(sorted(p.status_label for p in planes), ["Ready"] * 4 + ["Reserve"] * 2)
+        self.assertEqual(self.groups[3].avg_repair_time, 0)
+        self.sf[airgroups.PLANE_SECTION].data[planes[0].id * 304 + 160] = 9
+        self.sf[airgroups.PLANE_SECTION].data[planes[1].id * 304 + 160] = 77
+        labels = [p.status_label for p in self.groups[3].plane_list()]
+        self.assertIn("Flying", labels)
+        self.assertIn("Status 77", labels)
+
+    def test_plane_list_refuses_a_group_that_has_not_arrived_or_a_broken_chain(self):
+        with self.assertRaisesRegex(ValueError, "has not arrived"):
+            self.groups[2].plane_list()
+        g = self.groups[4020]
+        struct_pos = g._offset + airgroups.GROUP_CHAIN_OFFSET
+        g._data[struct_pos:struct_pos + 2] = (0).to_bytes(2, "little")
+        with self.assertRaisesRegex(ValueError, "chain"):
+            g.plane_list()
+
+    def test_avg_repair_time_is_the_floored_average_over_needing_planes(self):
+        self.assertEqual(self.groups[4020].avg_repair_time, 1)   # 14 // 9
+        self.assertEqual(self.groups[3199].avg_repair_time, 2)   # 17 // 7
+        self.assertEqual(self.groups[4205].avg_repair_time, 10)  # 10 // 1
+
+    def test_edit_planes_sets_fields_and_moves_the_group_repair_time(self):
+        g = self.groups[4020]
+        first = g.plane_list()[0]
+        self.assertEqual((first.status, first.delay), (airgroups.PLANE_DAMAGED, 3))
+        g.edit_planes([first.id], damage=9, delay=7, fatigue=5)
+        self.assertEqual((first.damage, first.delay, first.fatigue), (9, 7, 5))
+        self.assertEqual(g._i16(airgroups.REPAIR_OFFSET), 14 + 4)
+        g.edit_planes([first.id], delay=1)
+        self.assertEqual(g._i16(airgroups.REPAIR_OFFSET), 12)
+        self.assertEqual((first.damage, first.fatigue), (9, 5))
+        back = self.roundtrip()
+        again = {gr.id: gr for gr in airgroups.list_airgroups(back)}[4020]
+        self.assertEqual([(p.id, p.damage, p.delay, p.fatigue) for p in again.plane_list() if p.id == first.id],
+                         [(first.id, 9, 1, 5)])
+
+    def test_edit_planes_validation_writes_nothing(self):
+        g = self.groups[4020]
+        planes = g.plane_list()
+        ready = next(p for p in planes if p.status == airgroups.PLANE_READY)
+        needing = planes[0]
+        foreign = self.groups[3].plane_list()[0]
+        before = self.all_bytes()
+        cases = [([needing.id], dict(damage=100)), ([needing.id], dict(damage=-1)), ([needing.id], dict(fatigue=100)),
+                 ([needing.id], dict(delay=256)), ([needing.id], dict(delay=-1)), ([needing.id], dict(damage="3")),
+                 ([needing.id], dict(damage=True)), ([needing.id, foreign.id], dict(damage=1)),
+                 ([needing.id, 0], dict(damage=1)), ([needing.id, ready.id], dict(delay=2, damage=1))]
+        for ids, kwargs in cases:
+            with self.assertRaises(ValueError, msg=repr((ids, kwargs))):
+                g.edit_planes(ids, **kwargs)
+        with self.assertRaisesRegex(ValueError, f"Plane {ready.id}"):
+            g.edit_planes([ready.id], delay=1)
+        self.assertEqual(self.all_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "has not arrived"):
+            self.groups[2].edit_planes([], damage=1)
+
+    def test_edit_planes_delay_zero_on_a_ready_plane_is_allowed(self):
+        g = self.groups[4020]
+        ready = next(p for p in g.plane_list() if p.status == airgroups.PLANE_READY)
+        g.edit_planes([ready.id], delay=0, damage=4)
+        self.assertEqual((ready.delay, ready.damage), (0, 4))
+        self.assertEqual(g._i16(airgroups.REPAIR_OFFSET), 14)
+
+    def test_bulk_plane_fatigue_modes(self):
+        g = self.groups[4020]
+        ids = [p.id for p in g.plane_list()]
+        fatigue = lambda: {p.id: p.fatigue for p in g.plane_list()}
+        old = fatigue()
+        self.assertEqual(g.bulk_plane_fatigue(ids, "lower", 1), sum(v > 1 for v in old.values()))
+        self.assertEqual(fatigue(), {i: min(v, 1) for i, v in old.items()})
+        expected = sum(v >= 1 for v in fatigue().values())
+        self.assertEqual(g.bulk_plane_fatigue(ids, "subtract", 1), expected)
+        self.assertEqual(set(fatigue().values()), {0})
+        self.assertEqual(g.bulk_plane_fatigue(ids[:3], "set", 40), 3)
+        self.assertEqual(sorted(fatigue().values())[-3:], [40] * 3)
+        self.assertEqual(g.bulk_plane_fatigue(ids[:3], "set", 40), 0)
+        before = self.all_bytes()
+        for args in ((ids, "raise", 1), (ids, "set", 100), (ids, "set", -1), (ids, "set", "3"), ([0], "set", 1)):
+            with self.assertRaises(ValueError):
+                g.bulk_plane_fatigue(*args)
+        self.assertEqual(self.all_bytes(), before)
+
+    def test_repair_planes_now_updates_counts_repair_time_and_records(self):
+        g = self.groups[4020]
+        planes = g.plane_list()
+        picked = [p for p in planes if p.status in (4, 1)][:4] + [p for p in planes if p.status == 6][:2]
+        counts = (g.ready, g.maintenance, g.damaged)
+        removed = sum(p.delay for p in picked)
+        n = g.repair_planes_now([p.id for p in picked])
+        self.assertEqual(n, 4)
+        self.assertEqual(g.ready, counts[0] + 4)
+        self.assertEqual(g.maintenance + g.damaged, counts[1] + counts[2] - 4)
+        self.assertEqual(g._i16(airgroups.REPAIR_OFFSET), 14 - removed)
+        for p in picked:
+            self.assertEqual((p.status, p.damage, p.delay), (6, 0, 0))
+        self.assertTrue(self.check_group_consistent(self.roundtrip(), g))
+        self.assertEqual(g.repair_planes_now([p.id for p in picked]), 0)
+
+    def test_repair_planes_now_floors_a_stored_count_lower_than_the_records(self):
+        # Real saves have groups whose stored counts disagree with their records; repair must not fail half way.
+        g = self.groups[4020]
+        needing = [p for p in g.plane_list() if p.status == airgroups.PLANE_MAINTENANCE]
+        self.assertGreater(len(needing), 1)
+        g._data[g._offset + airgroups.MAINTENANCE_OFFSET] = 1
+        self.assertEqual(g.repair_planes_now([p.id for p in needing]), len(needing))
+        self.assertEqual(g.maintenance, 0)
+        for p in needing:
+            self.assertEqual(p.status, airgroups.PLANE_READY)
+
+    def test_repair_planes_now_everything_matches_repair_all(self):
+        g = self.groups[4020]
+        g.repair_planes_now([p.id for p in g.plane_list()])
+        self.assertEqual((g.ready, g.maintenance, g.damaged, g.reserve), (20, 0, 0, 0))
+        self.assertEqual(g._i16(airgroups.REPAIR_OFFSET), 0)
+        self.assertEqual(g.avg_repair_time, 0)
+
+    def test_clear_plane_damage_leaves_status_alone(self):
+        g = self.groups[4020]
+        planes = g.plane_list()
+        ready = [p for p in planes if p.status == 6][:2]
+        g.edit_planes([p.id for p in ready], damage=8)
+        damaged = next(p for p in planes if p.status == 1)
+        self.assertGreater(damaged.damage, 0)
+        n = g.clear_plane_damage([p.id for p in ready] + [damaged.id])
+        self.assertEqual(n, 2)
+        self.assertEqual([(p.status, p.damage) for p in ready], [(6, 0), (6, 0)])
+        self.assertGreater(damaged.damage, 0)
+        self.assertEqual(damaged.status, 1)
+
+    def test_flying_planes_are_never_changed_by_repair_or_the_counts(self):
+        g = self.groups[4020]
+        flier = next(p for p in g.plane_list() if p.status == 4)
+        flier._data[flier._offset + 160] = airgroups.PLANE_FLYING
+        before = bytes(g._data[g._offset:g._offset + airgroups.GROUP_RECORD_SIZE])
+        record = bytes(flier._data[flier._offset:flier._offset + 304])
+        self.assertEqual(g.repair_planes_now([flier.id]), 0)
+        self.assertEqual(g.clear_plane_damage([flier.id]), 0)
+        self.assertEqual(bytes(flier._data[flier._offset:flier._offset + 304]), record)
+        self.assertEqual(bytes(g._data[g._offset:g._offset + airgroups.GROUP_RECORD_SIZE]), before)
+        self.assertEqual(flier.status_label, "Flying")
+
 
 class DateHelperTests(unittest.TestCase):
     def test_day_date_round_trip(self):

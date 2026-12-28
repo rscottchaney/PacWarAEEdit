@@ -74,6 +74,11 @@ PLANE_FREED_OFFSET = 180
 PILOT_PLANE_OFFSET = 28
 # Plane status codes in the per-plane record.
 PLANE_READY, PLANE_MAINTENANCE, PLANE_DAMAGED, PLANE_RESERVE = 6, 4, 1, 2
+# Airborne planes: not in the four group counts (the group's u8 @201 counts them and is never written).
+PLANE_FLYING = 9
+PLANE_FATIGUE_OFFSET = 185
+PLANE_STATUS_LABELS = {PLANE_READY: "Ready", PLANE_MAINTENANCE: "Maintenance", PLANE_DAMAGED: "Damaged",
+                       PLANE_RESERVE: "Reserve", PLANE_FLYING: "Flying"}
 # (damage, repair time) written to a plane whose status changes; the pairs are the
 # most common real values for each status.
 PLANE_NEW_STATE = {PLANE_READY: (0, 0), PLANE_MAINTENANCE: (0, 1), PLANE_DAMAGED: (1, 1), PLANE_RESERVE: (0, 0)}
@@ -716,6 +721,127 @@ class AirGroup(Record):
         return [i * PLANE_RECORD_SIZE for i, (a, b) in enumerate(zip(low, high))
                 if a == want_low and b == want_high]
 
+    @property
+    def avg_repair_time(self):
+        """The game's "Av. repair time": the group's repair total over its maintenance + damaged planes (floored)."""
+        needing = self.maintenance + self.damaged
+        return max(0, self._i16(REPAIR_OFFSET)) // needing if needing else 0
+
+    def _plane_ids(self):
+        """Plane record indexes in chain order; ValueError if the group has not arrived or its chain is broken."""
+        if not self.arrived:
+            raise ValueError(f"{self.name} has not arrived")
+        planes = self._save[PLANE_SECTION].data
+        limit = min(PLANE_RECORD_COUNT, len(planes) // PLANE_RECORD_SIZE, 0x10000)
+        chain = self._plane_chain(planes, limit)
+        if sorted(chain) != sorted(pos // PLANE_RECORD_SIZE for pos in self._plane_records()):
+            raise ValueError(f"{self.name}'s plane chain does not match its plane records")
+        return chain
+
+    def plane_list(self):
+        """The group's planes in the order of the game's Planes screen.
+
+        Maintenance and damaged planes come first, longest est delay first; the others follow in
+        reverse chain order. Raises ValueError for a group that has not arrived or has a broken chain.
+        """
+        chain = self._plane_ids()[::-1]
+        out = [Plane(self._save, i) for i in chain]
+        needing = sorted((p for p in out if p.status in (PLANE_MAINTENANCE, PLANE_DAMAGED)),
+                         key=lambda p: -p.delay)
+        return needing + [p for p in out if p.status not in (PLANE_MAINTENANCE, PLANE_DAMAGED)]
+
+    def _select_planes(self, ids):
+        """Plane views for ids (each must belong to the group), without repeats, in the given order."""
+        members = set(self._plane_ids())
+        out, seen = [], set()
+        for i in ids:
+            if isinstance(i, bool) or not isinstance(i, int) or i not in members:
+                raise ValueError(f"Plane {i} does not belong to {self.name}")
+            if i not in seen:
+                seen.add(i)
+                out.append(Plane(self._save, i))
+        return out
+
+    def _add_repair(self, change):
+        repair = max(0, self._i16(REPAIR_OFFSET) + change)
+        struct.pack_into("<h", self._data, self._offset + REPAIR_OFFSET, repair)
+
+    def edit_planes(self, ids, damage=None, delay=None, fatigue=None):
+        """Set damage (0-99), est delay (0-255 days) and/or fatigue (0-99) on the given planes.
+
+        None leaves a field unchanged. A delay above 0 is only allowed on Maintenance and Damaged
+        planes. Everything is validated before anything is written; the group's repair time (402)
+        moves by the change in the planes' summed delays.
+        """
+        selected = self._select_planes(ids)
+        for name, value, high in (("Damage", damage, 99), ("Est delay", delay, 255), ("Fatigue", fatigue, 99)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer")
+            if not 0 <= value <= high:
+                raise ValueError(f"{name} must be between 0 and {high}")
+        if delay:
+            for p in selected:
+                if p.status not in (PLANE_MAINTENANCE, PLANE_DAMAGED):
+                    raise ValueError(f"Plane {p.id} is {p.status_label}; only Maintenance or Damaged planes can have a delay")
+        change = 0
+        for p in selected:
+            if damage is not None:
+                p._data[p._offset + PLANE_DAMAGE_OFFSET] = damage
+            if delay is not None:
+                change += delay - p.delay
+                p._data[p._offset + PLANE_REPAIR_OFFSET] = delay
+            if fatigue is not None:
+                p._data[p._offset + PLANE_FATIGUE_OFFSET] = fatigue
+        if change:
+            self._add_repair(change)
+
+    def bulk_plane_fatigue(self, ids, mode, amount):
+        """Change the fatigue of the given planes (modes as FATIGUE_BULK_MODES); return how many changed."""
+        selected = self._select_planes(ids)
+        _check_fatigue_bulk(mode, amount)
+        count = 0
+        for p in selected:
+            new = _bulk_fatigue_value(p.fatigue, mode, amount)
+            if new != p.fatigue:
+                p._data[p._offset + PLANE_FATIGUE_OFFSET] = new
+                count += 1
+        return count
+
+    def repair_planes_now(self, ids):
+        """Make the given Maintenance/Damaged planes Ready (damage 0, delay 0); return how many.
+
+        Other planes in ids are skipped. The group's counts are updated and its repair time (402) moves
+        by the change in the planes' summed delays.
+        """
+        todo = [p for p in self._select_planes(ids) if p.status in (PLANE_MAINTENANCE, PLANE_DAMAGED)]
+        # Counts are worked out before any write and floored at 0: a stored count can be lower than the records
+        # say, and a byte going negative half way through would leave the group partly changed.
+        maintenance = max(0, self.maintenance - sum(1 for p in todo if p.status == PLANE_MAINTENANCE))
+        damaged = max(0, self.damaged - sum(1 for p in todo if p.status == PLANE_DAMAGED))
+        self._data[self._offset + MAINTENANCE_OFFSET] = maintenance
+        self._data[self._offset + DAMAGED_OFFSET] = damaged
+        change = 0
+        for p in todo:
+            change -= p.delay
+            p._data[p._offset + PLANE_STATUS_OFFSET] = PLANE_READY
+            p._data[p._offset + PLANE_DAMAGE_OFFSET] = 0
+            p._data[p._offset + PLANE_REPAIR_OFFSET] = 0
+        if todo:
+            struct.pack_into("<h", self._data, self._offset + READY_OFFSET, self.ready + len(todo))
+            self._add_repair(change)
+        return len(todo)
+
+    def clear_plane_damage(self, ids):
+        """Set damage to 0 on the given Ready/Reserve planes; return how many changed. Status is unchanged."""
+        count = 0
+        for p in self._select_planes(ids):
+            if p.status in (PLANE_READY, PLANE_RESERVE) and p.damage:
+                p._data[p._offset + PLANE_DAMAGE_OFFSET] = 0
+                count += 1
+        return count
+
     def repair_all(self):
         """Move maintenance and damaged planes into ready; reserve is unchanged."""
         if not self.arrived:
@@ -723,6 +849,36 @@ class AirGroup(Record):
         if self.maintenance == 0 and self.damaged == 0:
             return
         self.set_plane_status(self.ready + self.maintenance + self.damaged, 0, 0, self.reserve)
+
+
+class Plane:
+    """One record of the plane section; `id` is the record index."""
+
+    def __init__(self, save, plane_id):
+        self.id = plane_id
+        self._data = save[PLANE_SECTION].data
+        self._offset = plane_id * PLANE_RECORD_SIZE
+
+    @property
+    def status(self):
+        return self._data[self._offset + PLANE_STATUS_OFFSET]
+
+    @property
+    def status_label(self):
+        return PLANE_STATUS_LABELS.get(self.status, f"Status {self.status}")
+
+    @property
+    def damage(self):
+        return self._data[self._offset + PLANE_DAMAGE_OFFSET]
+
+    @property
+    def delay(self):
+        """Est delay in days."""
+        return self._data[self._offset + PLANE_REPAIR_OFFSET]
+
+    @property
+    def fatigue(self):
+        return self._data[self._offset + PLANE_FATIGUE_OFFSET]
 
 
 class Pilot(Record):
@@ -832,27 +988,34 @@ def bulk_edit_pilots(pilots, field_names, mode, amount):
     return len(plan)
 
 
-def bulk_edit_fatigue(pilots, mode, amount):
-    """Apply one fatigue change to every pilot; return how many pilots changed.
-
-    mode "set" writes amount, "lower" caps fatigue at amount (never raises) and "subtract" removes amount,
-    flooring at 0. All new values are checked before anything is written.
-    """
+def _check_fatigue_bulk(mode, amount):
     if mode not in FATIGUE_BULK_MODES:
         raise ValueError(f"unknown fatigue edit mode {mode!r}")
     if isinstance(amount, bool) or not isinstance(amount, int):
         raise ValueError("Amount must be an integer")
     if not 0 <= amount <= 99:
         raise ValueError("Amount must be between 0 and 99")
+
+
+def _bulk_fatigue_value(current, mode, amount):
+    if mode == "set":
+        return amount
+    if mode == "lower":
+        return min(current, amount)
+    return max(current - amount, 0)
+
+
+def bulk_edit_fatigue(pilots, mode, amount):
+    """Apply one fatigue change to every pilot; return how many pilots changed.
+
+    mode "set" writes amount, "lower" caps fatigue at amount (never raises) and "subtract" removes amount,
+    flooring at 0. All new values are checked before anything is written.
+    """
+    _check_fatigue_bulk(mode, amount)
     plan = []
     for pilot in pilots:
         current = pilot.get("fatigue")
-        if mode == "set":
-            new = amount
-        elif mode == "lower":
-            new = min(current, amount)
-        else:
-            new = max(current - amount, 0)
+        new = _bulk_fatigue_value(current, mode, amount)
         if new != current:
             plan.append((pilot, {"fatigue": new}))
     for pilot, values in plan:
