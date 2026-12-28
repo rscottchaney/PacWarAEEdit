@@ -3477,6 +3477,116 @@ class GuiSmokeTests(unittest.TestCase):
         app.apply_bulk_pilots()
         self.assertEqual(late[0].get("experience"), 60)
 
+    def test_air_group_planes_tab(self):
+        from unittest import mock
+        from witpae import airgroups
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.group_search_var.set("18th PG/19th PS")
+        app.group_tree.selection_set("4020")
+        self.root.update()
+        g = app.groups[4020]
+        tree = app.plane_tree
+        self.assertEqual([int(i) for i in tree.get_children()], [p.id for p in g.plane_list()])
+        first = g.plane_list()[0]
+        self.assertEqual(tree.item(str(first.id), "values"),
+                         (str(first.id), "Damaged", str(first.delay), str(first.damage), str(first.fatigue)))
+        self.assertIn("needs_repair", tree.item(str(first.id), "tags"))
+        self.assertNotIn("needs_repair", tree.item(tree.get_children()[-1], "tags"))
+        self.assertEqual(app.plane_avg_repair.get(), "1 days")
+        self.assertEqual(app.plane_scope.get(), "all 20 planes")
+        self.assertIn("disabled", app.plane_edit_button.state())
+        # Single edit through Apply plane.
+        tree.selection_set(str(first.id))
+        self.root.update()
+        self.assertEqual(app.plane_scope.get(), "1 selected plane")
+        self.assertEqual(app.plane_edit_vars["delay"].get(), str(first.delay))
+        self.assertNotIn("disabled", app.plane_edit_button.state())
+        app.plane_edit_vars["delay"].set("6")
+        app.plane_edit_vars["damage"].set("9")
+        app.plane_edit_vars["fatigue"].set("4")
+        app.apply_plane()
+        self.assertEqual((first.delay, first.damage, first.fatigue), (6, 9, 4))
+        self.assertEqual(g._i16(airgroups.REPAIR_OFFSET), 17)
+        self.assertEqual(tree.selection(), (str(first.id),))
+        self.assertIn(4020, app.groups_edited)
+        self.assertTrue(app.dirty)
+        self.assertEqual(app.plane_avg_repair.get(), "1 days")
+        self.assertIn("not yet saved", app.status.get())
+        # A bad value shows an error and changes nothing.
+        before = bytes(app.save[airgroups.PLANE_SECTION].data)
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+            app.plane_edit_vars["damage"].set("100")
+            app.apply_plane()
+            app.plane_edit_vars["damage"].set("x")
+            app.apply_plane()
+        self.assertEqual(err.call_count, 2)
+        self.assertEqual(bytes(app.save[airgroups.PLANE_SECTION].data), before)
+        # Repair the selected maintenance/damaged planes; the counts box and the list follow.
+        needing = [p for p in g.plane_list() if p.status in (4, 1)]
+        tree.selection_set([str(p.id) for p in needing[:3]])
+        self.root.update()
+        self.assertEqual(app.plane_scope.get(), "3 selected planes")
+        self.assertIn("disabled", app.plane_edit_button.state())
+        ready_before = g.ready
+        app.repair_selected_planes()
+        self.assertEqual(g.ready, ready_before + 3)
+        self.assertEqual(app.plane_vars["ready"].get(), str(g.ready))
+        self.assertEqual(app.plane_vars["maintenance"].get(), str(g.maintenance))
+        self.assertEqual(len(tree.selection()), 3)
+        self.assertEqual({tree.set(str(p.id), "status") for p in needing[:3]}, {"Ready"})
+        self.assertEqual(app.status.get(), f"Repaired 3 planes of {g.name} (not yet saved)")
+        self.assertEqual(app.plane_avg_repair.get(), f"{g.avg_repair_time} days")
+        self.assertIn("edited", app.group_tree.item("4020", "tags"))
+        # Clear damage on a ready plane keeps its status.
+        ready = next(p for p in g.plane_list() if p.status == 6)
+        g.edit_planes([ready.id], damage=5)
+        app.show_group(g)
+        tree.selection_set(str(ready.id))
+        self.root.update()
+        app.clear_selected_plane_damage()
+        self.assertEqual((ready.status, ready.damage), (6, 0))
+        # Bulk fatigue on all planes (no selection).
+        tree.selection_remove(*tree.selection())
+        self.root.update()
+        self.assertEqual(app.plane_scope.get(), "all 20 planes")
+        app.plane_fatigue_mode_var.set("Set to")
+        app.plane_fatigue_amount_var.set("12")
+        app.apply_plane_fatigue()
+        self.assertEqual({p.fatigue for p in g.plane_list()}, {12})
+        self.assertEqual(app.status.get(), f"Fatigue changed on 20 planes of {g.name} (not yet saved)")
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+            app.plane_fatigue_amount_var.set("abc")
+            app.apply_plane_fatigue()
+            app.plane_fatigue_amount_var.set("100")
+            app.apply_plane_fatigue()
+        self.assertEqual(err.call_count, 2)
+        self.assertEqual({p.fatigue for p in g.plane_list()}, {12})
+        # The Pilots tab is still the first one.
+        self.assertEqual(app.group_lower_notebook.tab(0, "text"), "Pilots")
+        self.root.update_idletasks()
+        self.assertLessEqual(self.root.winfo_reqheight(), 1150)
+
+    def test_air_group_planes_tab_for_a_group_that_has_not_arrived(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        app.group_tree.selection_set("2")
+        self.root.update()
+        self.assertFalse(app.groups[2].arrived)
+        self.assertEqual(app.plane_tree.get_children(), ())
+        self.assertEqual(app.plane_scope.get(), "all 0 planes")
+        for widget in app.plane_bulk_widgets + [app.plane_edit_button]:
+            self.assertIn("disabled", widget.state())
+        self.assertEqual(app.plane_avg_repair.get(), "")
+        # The edits are disabled, but calling one directly reports the library's error instead of failing.
+        from unittest import mock
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+            app.repair_selected_planes()
+        self.assertEqual(err.call_count, 1)
+        self.assertEqual(app.groups_edited, set())
+
     def test_air_group_rest_report(self):
         from unittest import mock
         import witpae_editor

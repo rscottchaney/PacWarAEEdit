@@ -1496,6 +1496,8 @@ class EditorApp:
             (self.apply_pilot, self.pilot_vars.values()),
             (self.apply_bulk_pilots, (self.bulk_amount_var,)),
             (self.apply_bulk_fatigue, (self.fatigue_amount_var,)),
+            (self.apply_plane, self.plane_edit_vars.values()),
+            (self.apply_plane_fatigue, (self.plane_fatigue_amount_var,)),
             (self.apply_leader, self.group_leader.vars.values()),
             (self.apply_unit, self.unit_vars.values()),
             (self.apply_unit_equipment, self.unit_equipment_vars.values()),
@@ -1530,7 +1532,7 @@ class EditorApp:
                 self._bind_form_entry(widget, key)
         # The bulk edit amounts say how much to change, not a value of the shown record: a bulk edit leaves them as
         # typed, so they get Return but are never tinted or counted as unapplied.
-        untinted = {str(self.bulk_amount_var), str(self.fatigue_amount_var)}
+        untinted = {str(self.bulk_amount_var), str(self.fatigue_amount_var), str(self.plane_fatigue_amount_var)}
         for key, var in variables.items():
             if key not in untinted:
                 var.trace_add("write", lambda *args, key=key, var=var: self._form_written(key, var))
@@ -2882,6 +2884,7 @@ class EditorApp:
         # Pilots and commander sit below the list so the tab stays short enough for small screens.
         lower = ttk.Frame(left)
         lower.pack(side="bottom", fill="x", pady=(6, 0))
+        self.fatigue_modes = {"Set to": "set", "Lower to at most": "lower", "Subtract": "subtract"}
         self._build_pilots(lower)
         self.group_leader = self._build_leader(lower)
         self.group_leader.box.pack(side="top", fill="x", pady=(6, 0))
@@ -3036,9 +3039,13 @@ class EditorApp:
         self.plane_apply_button.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
         self.plane_repair_button = ttk.Button(box, text="Repair all", command=self.repair_planes, state="disabled")
         self.plane_repair_button.grid(row=3, column=2, columnspan=2, sticky="w", pady=(2, 0))
+        # The game's "Av. repair time": the group's repair total over its maintenance and damaged planes.
+        ttk.Label(box, text="Avg repair time").grid(row=4, column=0, columnspan=2, sticky="w", pady=1)
+        self.plane_avg_repair = tk.StringVar()
+        ttk.Label(box, textvariable=self.plane_avg_repair).grid(row=4, column=2, sticky="w", pady=1)
         self.plane_note = tk.StringVar()
         ttk.Label(box, textvariable=self.plane_note, foreground="gray40").grid(
-            row=4, column=0, columnspan=4, sticky="w")
+            row=5, column=0, columnspan=4, sticky="w")
 
     def _build_schedule(self, parent, row):
         """The group's five scheduled size changes (date, new size); schedule data, so always editable."""
@@ -3056,8 +3063,12 @@ class EditorApp:
             row=airgroups.SCHEDULE_COUNT + 1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
     def _build_pilots(self, parent):
-        box = ttk.LabelFrame(parent, text="Pilots", padding=4)
-        box.pack(side="top", fill="x")
+        # Pilots and the group's individual planes share the space as two notebook tabs, so the tab stays short.
+        notebook = self.group_lower_notebook = ttk.Notebook(parent)
+        notebook.pack(side="top", fill="x")
+        box = ttk.Frame(notebook, padding=4)
+        notebook.add(box, text="Pilots")
+        self._build_plane_list(notebook)
         cols = [("id", "ID", 50), ("name", "Name", 100), ("status", "Status", 60), ("delay", "Delay", 40), ("kills", "Kills", 35),
                 ("experience", "Exp", 35),
                 ("fatigue", "Fat", 35)] + [
@@ -3096,7 +3107,6 @@ class EditorApp:
             row=2, column=2, sticky="w", padx=(4, 0), pady=1)
         # Fatigue is lowered rather than raised, so it has its own modes and button; the scope is shared.
         ttk.Label(bulk, text="Fatigue").grid(row=3, column=0, sticky="w", padx=(0, 4), pady=(6, 1))
-        self.fatigue_modes = {"Set to": "set", "Lower to at most": "lower", "Subtract": "subtract"}
         self.fatigue_mode_var = tk.StringVar(value="Lower to at most")
         ttk.Combobox(bulk, textvariable=self.fatigue_mode_var, values=list(self.fatigue_modes), state="readonly",
                      width=16).grid(row=3, column=1, columnspan=2, sticky="w", pady=(6, 1))
@@ -3118,6 +3128,61 @@ class EditorApp:
         k = len(airgroups.PILOT_FIELDS)
         ttk.Button(edit, text="Apply pilot", command=self.apply_pilot).grid(
             row=k // per_row, column=2 * (k % per_row), columnspan=2, sticky="w", pady=1)
+
+    def _build_plane_list(self, notebook):
+        """The Planes tab: the group's planes as the game's Planes screen lists them, with edits below."""
+        box = ttk.Frame(notebook, padding=4)
+        notebook.add(box, text="Planes")
+        cols = [("id", "Plane", 60), ("status", "Status", 90), ("delay", "Est delay", 70), ("damage", "Damage", 60),
+                ("fatigue", "Fatigue", 60)]
+        self.plane_tree = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", selectmode="extended",
+                                       height=7)
+        for cid, heading, width in cols:
+            self.plane_tree.heading(cid, text=heading)
+            self.plane_tree.column(cid, width=width, anchor="e")
+        # Planes in maintenance or damaged are red, as in the game; flying planes are dimmed.
+        self.plane_tree.tag_configure("needs_repair", foreground="#b00000")
+        self.plane_tree.tag_configure("flying", foreground="gray55")
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.plane_tree.yview)
+        self.plane_tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.plane_tree.pack(side="top", fill="x")
+        self.plane_tree.bind("<<TreeviewSelect>>", lambda e: self.on_plane_select())
+        self.plane_edit_vars = {}
+        edit = ttk.Frame(box)
+        edit.pack(side="top", fill="x", pady=(4, 0))
+        self.plane_edit_entries = []
+        for k, (name, label) in enumerate((("delay", "Est delay"), ("damage", "Damage"), ("fatigue", "Fatigue"))):
+            ttk.Label(edit, text=label).grid(row=0, column=2 * k, sticky="w", padx=(0, 2), pady=1)
+            self.plane_edit_vars[name] = tk.StringVar()
+            entry = ttk.Entry(edit, textvariable=self.plane_edit_vars[name], width=5, state="disabled")
+            entry.grid(row=0, column=2 * k + 1, sticky="w", padx=(0, 12), pady=1)
+            self.plane_edit_entries.append(entry)
+        self.plane_edit_button = ttk.Button(edit, text="Apply plane", command=self.apply_plane, state="disabled")
+        self.plane_edit_button.grid(row=0, column=6, sticky="w", pady=1)
+        # Scope is the selected planes, or every plane of the group when none are selected.
+        bulk = ttk.Frame(box)
+        bulk.pack(side="top", fill="x", pady=(2, 0))
+        ttk.Label(bulk, text="Fatigue").grid(row=0, column=0, sticky="w", padx=(0, 2), pady=1)
+        self.plane_fatigue_mode_var = tk.StringVar(value="Lower to at most")
+        self.plane_fatigue_mode_box = ttk.Combobox(bulk, textvariable=self.plane_fatigue_mode_var,
+                                                   values=list(self.fatigue_modes), state="readonly", width=16)
+        self.plane_fatigue_mode_box.grid(row=0, column=1, sticky="w", pady=1)
+        ttk.Label(bulk, text="Amount").grid(row=0, column=2, sticky="w", padx=(8, 2), pady=1)
+        self.plane_fatigue_amount_var = tk.StringVar()
+        self.plane_fatigue_amount_entry = ttk.Entry(bulk, textvariable=self.plane_fatigue_amount_var, width=5)
+        self.plane_fatigue_amount_entry.grid(row=0, column=3, sticky="w", pady=1)
+        self.plane_fatigue_button = ttk.Button(bulk, text="Apply fatigue", command=self.apply_plane_fatigue)
+        self.plane_fatigue_button.grid(row=0, column=4, sticky="w", padx=(4, 0), pady=1)
+        self.plane_repair_selected_button = ttk.Button(bulk, text="Repair", command=self.repair_selected_planes)
+        self.plane_repair_selected_button.grid(row=1, column=0, sticky="w", pady=1)
+        self.plane_clear_button = ttk.Button(bulk, text="Clear damage", command=self.clear_selected_plane_damage)
+        self.plane_clear_button.grid(row=1, column=1, sticky="w", pady=1)
+        self.plane_scope = tk.StringVar()
+        ttk.Label(bulk, textvariable=self.plane_scope).grid(row=1, column=2, columnspan=3, sticky="w", padx=(8, 0))
+        self.plane_bulk_widgets = [self.plane_fatigue_mode_box, self.plane_fatigue_amount_entry,
+                                   self.plane_fatigue_button, self.plane_repair_selected_button,
+                                   self.plane_clear_button]
 
     def _build_leader(self, parent, apply_command=None, pady=1, suited=None):
         """A Commander box (name, rank, the seven ratings and an Apply button), not yet placed in its parent.
@@ -4632,6 +4697,7 @@ class EditorApp:
                             self.group_move_note)
             self._show_aircraft_choice(None)
             self._show_planes(None)
+            self.show_plane_list(None)
             self._show_schedule(None)
             self.show_pilots(None)
             self.show_leader(self.group_leader, None)
@@ -4654,6 +4720,7 @@ class EditorApp:
         self._show_move(g, self.group_move_var, self.group_move_box, self.group_move_button, self.group_move_note)
         self._show_aircraft_choice(g)
         self._show_planes(g)
+        self.show_plane_list(g)
         self._show_schedule(g)
         self.show_pilots(g)
         self.show_leader(self.group_leader, leader)
@@ -4700,6 +4767,7 @@ class EditorApp:
         for name, var in self.plane_vars.items():
             var.set(str(counts[name]) if g is not None else "")
         self.plane_total.set(str(g.planes) if g is not None else "")
+        self.plane_avg_repair.set(f"{g.avg_repair_time} days" if g is not None and g.arrived else "")
         state = "normal" if g is not None and g.arrived else "disabled"
         for entry in self.plane_entries:
             entry.configure(state=state)
@@ -4855,6 +4923,116 @@ class EditorApp:
                                      f"{f.label} must be a whole number from {f.min} to {f.max} (got {text!r}).")
                 return None
         return values
+
+    def show_plane_list(self, g):
+        """Fill the Planes tab with the group's planes; a group that has not arrived or has a broken chain
+        shows an empty list and its edits are disabled."""
+        previous = self.plane_tree.selection()
+        self.plane_tree.delete(*self.plane_tree.get_children())
+        planes = []
+        if g is not None:
+            try:
+                planes = g.plane_list()
+            except ValueError:
+                planes = []
+        for p in planes:
+            tags = ("needs_repair",) if p.status in (airgroups.PLANE_MAINTENANCE, airgroups.PLANE_DAMAGED) else ()
+            if p.status == airgroups.PLANE_FLYING:
+                tags = ("flying",)
+            self.plane_tree.insert("", "end", iid=str(p.id), tags=tags,
+                                   values=[p.id, p.status_label, p.delay, p.damage, p.fatigue])
+        selected = [i for i in previous if self.plane_tree.exists(i)]
+        if selected:
+            self.plane_tree.selection_set(selected)
+        for widget in self.plane_bulk_widgets:
+            widget.state(["!disabled"] if planes else ["disabled"])
+        self.on_plane_select()
+
+    def on_plane_select(self):
+        """Fill the single-plane editor for exactly one selected plane; with several or none it is idle."""
+        sel = self.plane_tree.selection()
+        one = len(sel) == 1 and self.group_current is not None
+        plane = airgroups.Plane(self.save, int(sel[0])) if one else None
+        for name, var in self.plane_edit_vars.items():
+            var.set(str(getattr(plane, name)) if plane else "")
+        for entry in self.plane_edit_entries:
+            entry.configure(state="normal" if plane else "disabled")
+        self.plane_edit_button.state(["!disabled"] if plane else ["disabled"])
+        count = len(self._plane_scope_ids())
+        noun = "plane" if count == 1 else "planes"
+        self.plane_scope.set(f"{count} selected {noun}" if sel else f"all {count} {noun}")
+
+    def _plane_scope_ids(self):
+        """Selected plane records of the shown group, else all of them."""
+        rows = self.plane_tree.selection() or self.plane_tree.get_children()
+        return [int(i) for i in rows]
+
+    def _change_plane_records(self, g, change, message):
+        """Run change() (returns a count, or None), then mark the group edited if any plane record differs."""
+        def snapshot():
+            try:
+                return [(p.id, p.status, p.damage, p.delay, p.fatigue) for p in g.plane_list()]
+            except ValueError:
+                return None
+        before = snapshot()
+        try:
+            result = change()
+        except ValueError as exc:
+            messagebox.showerror("Cannot change planes", str(exc))
+            return
+        if snapshot() != before:
+            self.groups_edited.add(g.id)
+            self.dirty = True
+            self.status.set(message(result) + " (not yet saved)")
+        self.refresh_group_list()
+        self.show_group(g)
+
+    def apply_plane(self):
+        if self.group_current is None or len(self.plane_tree.selection()) != 1:
+            return
+        g = self.groups[self.group_current]
+        plane_id = int(self.plane_tree.selection()[0])
+        values = {}
+        for name, label in (("delay", "Est delay"), ("damage", "Damage"), ("fatigue", "Fatigue")):
+            text = self.plane_edit_vars[name].get().strip()
+            try:
+                values[name] = int(text)
+            except ValueError:
+                messagebox.showerror("Invalid value", f"{label} must be a whole number (got {text!r}).")
+                return
+        self._change_plane_records(g, lambda: g.edit_planes([plane_id], **values),
+                                   lambda _n: f"Edited plane {plane_id} of {g.name}")
+
+    def apply_plane_fatigue(self):
+        if self.group_current is None:
+            return
+        text = self.plane_fatigue_amount_var.get().strip()
+        try:
+            amount = int(text)
+        except ValueError:
+            messagebox.showerror("Invalid value", f"Amount must be a whole number (got {text!r}).")
+            return
+        g = self.groups[self.group_current]
+        mode = self.fatigue_modes[self.plane_fatigue_mode_var.get()]
+        self._change_plane_records(
+            g, lambda: g.bulk_plane_fatigue(self._plane_scope_ids(), mode, amount),
+            lambda n: f"Fatigue changed on {n} plane{'s' if n != 1 else ''} of {g.name}")
+
+    def repair_selected_planes(self):
+        if self.group_current is None:
+            return
+        g = self.groups[self.group_current]
+        self._change_plane_records(
+            g, lambda: g.repair_planes_now(self._plane_scope_ids()),
+            lambda n: f"Repaired {n} plane{'s' if n != 1 else ''} of {g.name}")
+
+    def clear_selected_plane_damage(self):
+        if self.group_current is None:
+            return
+        g = self.groups[self.group_current]
+        self._change_plane_records(
+            g, lambda: g.clear_plane_damage(self._plane_scope_ids()),
+            lambda n: f"Cleared damage on {n} plane{'s' if n != 1 else ''} of {g.name}")
 
     def show_pilots(self, g):
         previous = self.pilot_tree.selection()
