@@ -82,6 +82,7 @@ class ShipTests(unittest.TestCase):
     def test_labels(self):
         self.assertEqual(ships.type_label(12), "DD")
         self.assertEqual(ships.type_label(13), "DE?")
+        self.assertEqual(ships.type_label(15), "E")  # Escort, confirmed in game
         self.assertEqual(ships.type_label(99), "99")
         self.assertEqual(aircraft.nation_label(10), "French")
         self.assertEqual(aircraft.nation_label(14), "India?")

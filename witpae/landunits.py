@@ -14,7 +14,7 @@ from .airgroups import Record, list_airgroups
 from .bases import (
     INDEX_RECORD_SIZE, INDEX_SECTION, LOCATION_SECTION, MAX_VALUE, NAME_SIZE, RECORD_COUNT,
     RECORD_SIZE, SIDE_OFFSET, SIDES, TYPE_OFFSET, X_OFFSET, Y_OFFSET, Field, decode_name, is_place,
-    PIXEL_X_OFFSET, PIXEL_Y_OFFSET, place_hex, place_pixel, place_side_id,
+    PIXEL_X_OFFSET, PIXEL_Y_OFFSET, list_places, place_hex, place_pixel, place_side_id,
 )
 from .factories import DEVICE_RECORD_SIZE, DEVICE_SECTION, _plain_name
 
@@ -26,6 +26,7 @@ LAND_TYPES = frozenset(TYPES) | frozenset(GUESSED_TYPES)
 HQ_OFFSET = 122
 LEADER_OFFSET = 128  # u16 leader id; 0 = none (see leaders.LOCATION_LEADER_OFFSET)
 LOCATION_OFFSET = 86
+EMBARKED_OFFSET = 1115  # u8, 1 = aboard a ship (see lcutargets)
 TARGET_OFFSET = 102
 # A unit's map icon sits beside its place: left for Allied, right for Japanese (all but
 # 23 of 1725 placed units). The game names a unit's location after the nearest base to
@@ -183,34 +184,86 @@ class LandUnit(Record):
     @property
     def move_blocker(self):
         """Why the unit cannot be moved, or "" when it can."""
+        if not self.arrived:
+            return "not arrived"
+        if self._u8(EMBARKED_OFFSET) == 1:
+            return "aboard a ship"
         loc = self.location_id
-        if not is_place(self._save, loc):
-            return "not at a base or town (not arrived)"
-        if (self._i16(X_OFFSET), self._i16(Y_OFFSET)) != place_hex(self._save, loc):
-            return "on the march"
+        # Units in transit off the map have no place and no hex; an embarked unit can keep a real hex.
+        if loc == 0 and (self._i16(X_OFFSET), self._i16(Y_OFFSET)) == (0, 0):
+            return "no position on the map"
+        if loc != 0 and not is_place(self._save, loc):
+            return "not at a base or town"
         return ""
+
+    @property
+    def position(self):
+        """(location id, x, y, target id): what a move changes."""
+        return self.location_id, self._i16(X_OFFSET), self._i16(Y_OFFSET), self.target_id
+
+    @property
+    def at_place(self):
+        """True when the location is a base or town (even if the unit has since marched away)."""
+        return is_place(self._save, self.location_id)
+
+    @property
+    def on_march(self):
+        """True when located at a base or town but standing in another hex."""
+        return self.at_place and (self._i16(X_OFFSET), self._i16(Y_OFFSET)) != place_hex(self._save, self.location_id)
 
     @property
     def can_move(self):
         return not self.move_blocker
 
-    def move_to(self, place_id):
-        """Move to a base or town on the same side; sets location, hex, target and map position."""
+    def _check_movable(self):
         if self.move_blocker:
             raise ValueError(f"{self.name} cannot be moved: {self.move_blocker}")
+
+    def _write_position(self, loc, x, y, target, pixel):
+        """Write location, hex, target and the map position (the index section's two i32)."""
+        struct.pack_into("<h", self._data, self._offset + LOCATION_OFFSET, loc)
+        struct.pack_into("<h", self._data, self._offset + X_OFFSET, x)
+        struct.pack_into("<h", self._data, self._offset + Y_OFFSET, y)
+        struct.pack_into("<h", self._data, self._offset + TARGET_OFFSET, target)
+        dx, dy = ICON_SHIFT[place_side_id(self._save, self.id)]
+        index = self._save[INDEX_SECTION].data
+        struct.pack_into("<2i", index, self.id * INDEX_RECORD_SIZE + PIXEL_X_OFFSET, pixel[0] + dx, pixel[1] + dy)
+
+    def move_to(self, place_id):
+        """Move to a base or town on the same side; sets location, hex, target and map position.
+
+        Works from a base, from the field and from the march (the march is cancelled).
+        """
+        self._check_movable()
         if not is_place(self._save, place_id):
             raise ValueError(f"{place_id!r} is not a base or town")
         if place_side_id(self._save, place_id) != place_side_id(self._save, self.id):
             raise ValueError(f"{self.name} can only move to a place on its own side")
         x, y = place_hex(self._save, place_id)
-        struct.pack_into("<h", self._data, self._offset + LOCATION_OFFSET, place_id)
-        struct.pack_into("<h", self._data, self._offset + X_OFFSET, x)
-        struct.pack_into("<h", self._data, self._offset + Y_OFFSET, y)
-        struct.pack_into("<h", self._data, self._offset + TARGET_OFFSET, place_id)
-        px, py = place_pixel(self._save, place_id)
-        dx, dy = ICON_SHIFT[place_side_id(self._save, self.id)]
-        index = self._save[INDEX_SECTION].data
-        struct.pack_into("<2i", index, self.id * INDEX_RECORD_SIZE + PIXEL_X_OFFSET, px + dx, py + dy)
+        self._write_position(place_id, x, y, place_id, place_pixel(self._save, place_id))
+
+    def move_to_hex(self, x, y, hexmap):
+        """Move to a land hex (see terrain.HexMap); location 0, target 0, map position of the hex.
+
+        A base or town of the unit's own side in the hex makes this a plain move_to. An enemy place
+        in the hex, a hex without land and a hex the unit already holds are refused. Nothing is
+        written unless every check passes.
+        """
+        from . import mapview  # mapview imports this module
+        self._check_movable()
+        if not hexmap.has_land(x, y):
+            raise ValueError(f"hex {x},{y} is not a land hex")
+        side = place_side_id(self._save, self.id)
+        here = [p for p in list_places(self._save) if (p.x, p.y) == (x, y)]
+        own = [p for p in here if p.side_id == side]
+        if own:
+            return self.move_to(own[0].id)
+        if here:
+            raise ValueError(f"hex {x},{y} holds {here[0].name}, which belongs to the other side")
+        if self.location_id == 0 and (self._i16(X_OFFSET), self._i16(Y_OFFSET)) == (x, y):
+            raise ValueError(f"{self.name} is already in hex {x},{y}")
+        px, py = mapview.hex_to_pixel(x, y)
+        self._write_position(0, x, y, 0, (px + 6, py + 5))
 
     # ---- equipment ------------------------------------------------------
 
