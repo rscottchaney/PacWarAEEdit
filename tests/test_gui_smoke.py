@@ -75,6 +75,14 @@ class GuiSmokeTests(unittest.TestCase):
             widget = widget.master
         return widget
 
+    def test_wheel_over_a_window_tk_made_itself_is_ignored(self):
+        import types
+        import witpae_editor
+        witpae_editor.EditorApp(self.root)
+        # Tkinter gives the path string for a widget Python does not know, such as a combobox's drop-down list.
+        event = types.SimpleNamespace(widget=".!combobox.popdown.f.l", x_root=0, y_root=0, delta=120)
+        witpae_editor.ScrollableFrame._on_wheel(event)
+
     def test_detail_panels_scroll_on_a_small_screen(self):
         import witpae_editor
         app = witpae_editor.EditorApp(self.root)
