@@ -3329,7 +3329,8 @@ class EditorApp:
         self.unit_leader = self._build_leader(
             right, self.apply_unit_leader, pady=0,
             suited=lambda: self.unit_current is not None and self.units[self.unit_current].type != "HQ")
-        self.unit_leader.box.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        # The move row takes three grid rows (box, button, note).
+        self.unit_leader.box.grid(row=row + 3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
     def _build_leaders_tab(self):
         tab = self.leaders_tab = ttk.Frame(self.notebook, padding=4)

@@ -1436,6 +1436,19 @@ class GuiSmokeTests(unittest.TestCase):
             app.move_unit()
         self.assertTrue(err.called)
 
+    def test_move_rows_are_not_covered_by_other_widgets(self):
+        import witpae_editor
+        app = witpae_editor.EditorApp(self.root)
+        for button in (app.unit_move_button, app.group_move_button):
+            cells = {}
+            for w in button.master.grid_slaves():
+                info = w.grid_info()
+                row, col = int(info["row"]), int(info["column"])
+                for r in range(row, row + int(info["rowspan"])):
+                    for c in range(col, col + int(info["columnspan"])):
+                        self.assertNotIn((r, c), cells, f"{w} overlaps {cells.get((r, c))}")
+                        cells[(r, c)] = w
+
     def test_change_air_group_aircraft(self):
         from unittest import mock
         import witpae_editor
