@@ -1178,6 +1178,10 @@ class ScrollableFrame(ttk.LabelFrame):
 
     @staticmethod
     def _on_wheel(event):
+        # Tkinter passes the path string instead of a widget for windows Tk made itself (a combobox's
+        # drop-down list) or that are being destroyed; none of them is inside a panel.
+        if isinstance(event.widget, str):
+            return
         try:
             widget = event.widget.winfo_containing(event.x_root, event.y_root)
         except (KeyError, tk.TclError):
