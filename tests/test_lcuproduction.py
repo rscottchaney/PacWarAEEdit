@@ -41,8 +41,8 @@ class FakeUnit:
         return self._v.get(pos, 0)
 
     @property
-    def move_blocker(self):
-        return "" if self._arrived else "not at a base or town (not arrived)"
+    def at_place(self):
+        return self._arrived
 
 
 DEVICES = {1: ("Rifle Squad", 23, 17), 2: ("Engineer Squad", 24, 6), 3: ("Gun", 19, 10), 4: ("Truck", 25, 15),

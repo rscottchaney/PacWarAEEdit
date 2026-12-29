@@ -1433,10 +1433,10 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertIn(5560, app.units_edited)
         self.assertTrue(app.dirty)
         self.assertEqual(app.unit_info["location"].get(), "581 Midway Island")
-        app.unit_tree.selection_set("6652")  # on the march
+        app.unit_tree.selection_set("3029")  # aboard a ship
         self.root.update()
         self.assertTrue(app.unit_move_button.instate(["disabled"]))
-        self.assertIn("march", app.unit_move_note.get())
+        self.assertIn("ship", app.unit_move_note.get())
         app.unit_tree.selection_set("5639")
         self.root.update()
         app.unit_move_var.set("")
@@ -1444,10 +1444,201 @@ class GuiSmokeTests(unittest.TestCase):
             app.move_unit()
         self.assertTrue(err.called)
 
+    def _hex_folder(self, sea=(), land=(), default=2):
+        """A temp game folder holding a pwhexe.dat of `default` terrain (2 land, 0 sea), with `sea` and `land`
+        hexes overriding it; returns its path."""
+        import tempfile
+        from witpae import terrain
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data = bytearray(terrain.FILE_SIZE)
+        for i in range(terrain.COLUMNS * terrain.ROWS):
+            data[i * terrain.RECORD_SIZE + terrain.TERRAIN_OFFSET] = default
+        for kind, hexes in ((0, sea), (2, land)):
+            for x, y in hexes:
+                data[(x * terrain.ROWS + y) * terrain.RECORD_SIZE + terrain.TERRAIN_OFFSET] = kind
+        with open(os.path.join(tmp.name, terrain.FILE_NAME), "wb") as f:
+            f.write(data)
+        return tmp.name
+
+    def _app_with_hexes(self, folder):
+        from unittest import mock
+        import witpae_editor
+        patch = mock.patch.object(witpae_editor.EditorApp, "_game_dirs", lambda self: [folder])
+        patch.start()
+        self.addCleanup(patch.stop)
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        return app
+
+    def test_land_unit_moves_to_typed_hex(self):
+        from unittest import mock
+        import witpae_editor
+        from witpae import landunits
+        app = self._app_with_hexes(self._hex_folder(sea=[(123, 50)]))
+        # The unit box takes typed text; the air group box does not.
+        app.group_tree.selection_set("3626")
+        self.root.update()
+        self.assertEqual(str(app.group_move_box.cget("state")), "readonly")
+        app.unit_tree.selection_set("5560")
+        self.root.update()
+        self.assertEqual(str(app.unit_move_box.cget("state")), "normal")
+        self.assertIn("type a hex", app.unit_move_note.get())
+        app.unit_move_var.set("120, 50")
+        app.dirty = False
+        app.move_unit()
+        u = app.units[5560]
+        self.assertEqual(u.position, (0, 120, 50, 0))
+        self.assertIn(5560, app.units_edited)
+        self.assertTrue(app.dirty)
+        self.assertEqual(app.unit_info["location"].get(), "0 ")
+        # A space also separates the numbers; the unit is now in the field, so it can move again.
+        app.unit_move_var.set("121 50")
+        app.move_unit()
+        self.assertEqual(app.units[5560].position, (0, 121, 50, 0))
+        # Enter in the box is bound to Move (only the typed box has it).
+        self.assertTrue(app.unit_move_box.bind("<Return>"))
+        self.assertFalse(app.group_move_box.bind("<Return>"))
+        app.unit_move_var.set("122,50")
+        app.move_unit()
+        self.assertEqual(app.units[5560].position, (0, 122, 50, 0))
+        # Bad input, sea and the same hex are refused without a change.
+        before = bytes(app.save[landunits.LOCATION_SECTION].data)
+        for text in ("nowhere", "112", "1,2,3", "123,50", "300,10", "122,50"):
+            app.unit_move_var.set(text)
+            with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+                app.move_unit()
+            self.assertTrue(err.called, text)
+        self.assertEqual(bytes(app.save[landunits.LOCATION_SECTION].data), before)
+        # A place label still takes the place path, and from the field.
+        app.unit_move_var.set("Midway Island (581)")
+        app.move_unit()
+        self.assertEqual(app.units[5560].position, (581, 158, 91, 581))
+
+    def test_marching_unit_moves_and_note_for_blocked_units(self):
+        app = self._app_with_hexes(self._hex_folder())
+        app.unit_tree.selection_set("6855")  # on the march
+        self.root.update()
+        self.assertFalse(app.unit_move_button.instate(["disabled"]))
+        app.unit_move_var.set("Midway Island (581)")
+        app.move_unit()
+        self.assertEqual(app.units[6855].position, (581, 158, 91, 581))
+        self.assertIn(6855, app.units_edited)
+        app.unit_tree.selection_set("8")  # not arrived
+        self.root.update()
+        self.assertTrue(app.unit_move_button.instate(["disabled"]))
+        self.assertIn("not arrived", app.unit_move_note.get())
+
+    def test_hex_moves_unavailable_without_terrain_file(self):
+        import tempfile
+        from unittest import mock
+        import witpae_editor
+        with tempfile.TemporaryDirectory() as empty:
+            app = self._app_with_hexes(empty)
+            app.unit_tree.selection_set("5560")
+            self.root.update()
+            self.assertIn("pwhexe.dat not found", app.unit_move_note.get())
+            self.assertFalse(app.unit_move_button.instate(["disabled"]))
+            app.unit_move_var.set("120,50")
+            with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+                app.move_unit()
+            self.assertTrue(err.called)
+            self.assertEqual(app.units[5560].location_id, 584)
+            app.unit_move_var.set("Midway Island (581)")
+            app.move_unit()
+            self.assertEqual(app.units[5560].location_id, 581)
+
+    def test_unreadable_terrain_file_does_not_break_loading(self):
+        from witpae import terrain
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, terrain.FILE_NAME), "wb") as f:
+                f.write(b"short")
+            app = self._app_with_hexes(folder)
+            app.unit_tree.selection_set("5560")
+            self.root.update()
+            self.assertIn("cannot be read", app.unit_move_note.get())
+
+    def _sea_tf(self, app):
+        from witpae import bases
+        places = {(p.x, p.y) for p in bases.list_places(app.save)}
+        return next(t for t in app.taskforces.values() if t.side == "Allied" and t.hex not in places)
+
+    def test_move_whole_task_force(self):
+        from unittest import mock
+        import witpae_editor
+        from witpae import bases
+        app = self._app_with_hexes(self._hex_folder(default=0, land=[(0, 0)]))
+        tf = self._sea_tf(app)
+        app.tf_tree.selection_set(str(tf.id))
+        self.root.update()
+        self.assertEqual(str(app.tf_whole_box.cget("state")), "normal")
+        self.assertIn("type a hex", app.tf_whole_note.get())
+        self.assertIn("Midway Island (581)", app.tf_whole_box.cget("values"))
+        self.assertTrue(app.tf_whole_box.bind("<Return>"))
+        x, y = tf.hex[0] + 2, tf.hex[1]
+        app.tf_whole_var.set(f"{x},{y}")
+        app.dirty = False
+        app.move_tf()
+        self.assertEqual(tf.hex, (x, y))
+        self.assertIn(tf.id, app.tfs_edited)
+        self.assertTrue(app.dirty)
+        self.assertEqual(app.tf_info["hex"].get(), f"{x},{y}")
+        # A place label works too, and the TF can be moved again at once.
+        app.tf_whole_var.set("Midway Island (581)")
+        app.move_tf()
+        self.assertEqual(tf.hex, bases.place_hex(app.save, 581))
+        # Refusals show an error and change nothing: land, same hex, bad text, enemy place.
+        before = bytes(app.save[0x13].data)
+        enemy = next(p for p in bases.list_places(app.save) if p.side_id == 0)
+        for text in ("0,0", "158,91", "nowhere", "1,2,3", f"{enemy.name} ({enemy.id})"):
+            app.tf_whole_var.set(text)
+            with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+                app.move_tf()
+            self.assertTrue(err.called, text)
+        self.assertEqual(bytes(app.save[0x13].data), before)
+
+    def test_move_whole_task_force_needs_terrain_file(self):
+        import tempfile
+        from unittest import mock
+        import witpae_editor
+        with tempfile.TemporaryDirectory() as empty:
+            app = self._app_with_hexes(empty)
+            tf = self._sea_tf(app)
+            app.tf_tree.selection_set(str(tf.id))
+            self.root.update()
+            self.assertIn("pwhexe.dat not found", app.tf_whole_note.get())
+            before = bytes(app.save[0x13].data)
+            app.tf_whole_var.set("Midway Island (581)")
+            with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+                app.move_tf()
+            self.assertTrue(err.called)
+            self.assertEqual(bytes(app.save[0x13].data), before)
+
+    def test_ship_moves_from_a_task_force_to_a_far_port(self):
+        app = self._app_with_hexes(self._hex_folder())
+        app.tf_tree.selection_set("14409")
+        self.root.update()
+        app.tf_ship_tree.selection_set("4342")
+        self.root.update()
+        labels = list(app.tf_move_box.cget("values"))
+        far = next(l for l in labels if l.startswith("Midway Island (port"))
+        self.assertEqual(labels.index("Pearl Harbor (port)") < labels.index(far), True)
+        app.tf_move_box.current(labels.index(far))
+        app.move_tf_ship()
+        self.assertEqual(app.shiprecs[4342].base_id, 581)
+        self.assertIn(4342, app.shiprecs_edited)
+        self.assertIn(14409, app.tfs_edited)
+        self.assertNotIn("4342", app.tf_ship_tree.get_children())
+        # The Ships tab offers the same far ports to a ship docked at Pearl Harbor.
+        app.shiprec_tree.selection_set("4319")
+        self.root.update()
+        self.assertTrue(any(l.startswith("Midway Island (port") for l in app.shiprec_move_box.cget("values")))
+
     def test_move_rows_are_not_covered_by_other_widgets(self):
         import witpae_editor
         app = witpae_editor.EditorApp(self.root)
-        for button in (app.unit_move_button, app.group_move_button):
+        for button in (app.unit_move_button, app.group_move_button, app.tf_whole_button):
             cells = {}
             for w in button.master.grid_slaves():
                 info = w.grid_info()

@@ -83,7 +83,7 @@ def status_of(unit):
         return NOT_SCHEDULED
     if days > 0:
         return REINFORCEMENT
-    return NO_DATE if unit.move_blocker.startswith("not at a base") else ACTIVE
+    return ACTIVE if unit.at_place else NO_DATE
 
 
 def slots_of(unit):

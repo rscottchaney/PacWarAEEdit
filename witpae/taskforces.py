@@ -14,8 +14,9 @@ from collections import namedtuple
 
 from . import shiprecords
 from .airgroups import SHIP_RECORD_COUNT, SHIP_RECORD_SIZE, SHIP_SECTION
-from .bases import (LOCATION_SECTION, NAME_SIZE, RECORD_COUNT, RECORD_SIZE as LOCATION_RECORD_SIZE, SIDES,
-                    TYPE_OFFSET, decode_name, is_place, list_places, place_hex, place_side_id)
+from .bases import (INDEX_RECORD_SIZE, INDEX_SECTION, LOCATION_SECTION, NAME_SIZE, PIXEL_X_OFFSET, RECORD_COUNT,
+                    RECORD_SIZE as LOCATION_RECORD_SIZE, SIDES, TYPE_OFFSET, X_OFFSET, Y_OFFSET, decode_name, is_place,
+                    list_places, place_hex, place_side_id)
 from .factories import _plain_name
 
 TF_SECTION = 0x46
@@ -200,6 +201,15 @@ class TaskForce:
         return ship_side(self._save, ships[0]) if ships else ""
 
     @property
+    def move_blocker(self):
+        """Why the whole TF cannot be moved with move_task_force, or "" when it can."""
+        return "" if self.ship_count else "no ships"
+
+    @property
+    def can_move(self):
+        return not self.move_blocker
+
+    @property
     def mission(self):
         return self._save[TF_SECTION].data[(self.id - TF_BASE_ID) * TF_RECORD_SIZE + MISSION_OFFSET]
 
@@ -312,6 +322,51 @@ def set_destination(save, tf_id, place_id):
         _put_loc(save, tf_id, off + 2, there[1] & 0xFFFF)
 
 
+def move_task_force(save, tf_id, dest, hexmap):
+    """Move a whole task force to a sea hex or to a coastal base or town of its side.
+
+    `dest` is a place id or an (x, y) hex tuple; `hexmap` is a terrain.HexMap. The TF's position is its
+    location record's hex (36, 38) and its map pixel (index section); the TF is left stopped with no orders,
+    as the game stores a stationary TF: destination (56, 58), route length (320) and the location record's
+    destination (660) are 0, and its destination hexes (662, 760) are the TF's own hex. The home port, order
+    flags and mission are kept. Ships, carrier air groups and embarked land units follow the TF and are not
+    touched; the ships are not docked at a port. ValueError, nothing written, on refusal.
+    """
+    ships = _checked_tf(save, tf_id)
+    if not ships:
+        raise ValueError(f"TF {tf_id} has no ships")
+    side = ship_side(save, ships[0])
+    if isinstance(dest, tuple):
+        if len(dest) != 2 or any(isinstance(v, bool) or not isinstance(v, int) for v in dest):
+            raise ValueError(f"{dest!r} is not a hex")
+        x, y = dest
+        here_places = [p for p in list_places(save) if (p.x, p.y) == (x, y)]
+        enemy = next((p for p in here_places if SIDES.get(p.side_id) != side), None)
+        if enemy is not None:
+            raise ValueError(f"hex {x},{y} holds {enemy.name or enemy.id}, which belongs to the other side")
+    else:
+        dest = _int(dest, "destination")
+        if not is_place(save, dest):
+            raise ValueError(f"{dest} is not a base or town")
+        if SIDES.get(place_side_id(save, dest)) != side:
+            raise ValueError("destination belongs to the other side")
+        x, y = place_hex(save, dest)
+    if not hexmap.has_sea(x, y):
+        raise ValueError(f"hex {x},{y} has no sea for a task force")
+    if place_hex(save, tf_id) == (x, y):
+        raise ValueError(f"task force is already in hex {x},{y}")
+    from . import mapview  # mapview imports this module
+    px, py = mapview.hex_to_pixel(x, y)
+    struct.pack_into("<2h", save[LOCATION_SECTION].data, tf_id * LOCATION_RECORD_SIZE + X_OFFSET, x, y)
+    struct.pack_into("<2i", save[INDEX_SECTION].data, tf_id * INDEX_RECORD_SIZE + PIXEL_X_OFFSET, px + 6, py + 5)
+    for off in (DEST_OFFSET, DEST_COPY_OFFSET, ROUTE_LENGTH_OFFSET):
+        _put_tf_u16(save, tf_id, off, 0)
+    _put_loc(save, tf_id, LOC_DEST_OFFSET, 0)
+    for off in (LOC_DEST_HEX_OFFSET, LOC_DEST_HEX_COPY_OFFSET):
+        _put_loc(save, tf_id, off, x & 0xFFFF)
+        _put_loc(save, tf_id, off + 2, y & 0xFFFF)
+
+
 def _members(save, tf_id):
     if not is_task_force(save, tf_id):
         raise ValueError(f"{tf_id!r} is not a task force")
@@ -365,10 +420,12 @@ def _plan(save, ship_id, dest_id):
         raise ValueError(f"{dest_id} is not a task force, base or town")
     if dest_id == src:
         raise ValueError("ship is already there")
-    # A ship docked outside a TF can move to any port of its side; it stores no map position of its
-    # own, so only its base (60) and the two port chains change. Every other move stays in one hex.
+    # A ship can move to any port of its side, in any hex; it stores no map position of its own, so only
+    # its base (60) or TF (62) and the two chains change. Moves to a TF stay in one hex. A TF ship goes
+    # to a port in its own hex whatever the port size (no dropping ships at sea), a farther one needs a port.
     port_to_port = not src_tf and not dest_is_tf
-    if port_to_port and port_size(save, dest_id) < 1:
+    far_port = not dest_is_tf and place_hex(save, src) != place_hex(save, dest_id)
+    if (port_to_port or far_port) and port_size(save, dest_id) < 1:
         raise ValueError(f"{_name(save, dest_id) or dest_id} has no port")
     src_ships = chain(save, src)
     if ship_id not in src_ships:
@@ -379,7 +436,7 @@ def _plan(save, ship_id, dest_id):
             raise ValueError("cannot move the last ship out of a task force")
         if _flagship(save, src) not in src_ships:
             raise ValueError(f"flagship of TF {src} is not one of its ships")
-    if not port_to_port and place_hex(save, src) != place_hex(save, dest_id):
+    if dest_is_tf and place_hex(save, src) != place_hex(save, dest_id):
         raise ValueError("destination is not in the same hex")
     if dest_is_tf:
         if not dest_ships:
@@ -435,8 +492,8 @@ def can_move(save, ship_id, destination):
 def destinations(save, ship_id):
     """Valid destinations for a ship as Destination tuples; [] if none.
 
-    TFs and ports in the ship's hex come first. A ship docked outside a TF can also go to any other port of
-    its side, listed after them by name.
+    TFs and ports in the ship's hex come first. Any other port of the ship's side (port size 1 or more) follows,
+    by name, whether the ship is docked or in a TF.
     """
     if not _ship_exists(save, ship_id):
         return []
@@ -459,15 +516,13 @@ def destinations(save, ship_id):
             out.append(Destination(dest, f"{label} ({_loc(save, dest, COUNT_OFFSET)} ships)", "tf"))
         else:
             out.append(Destination(dest, f"{_name(save, dest)} (port)", "port"))
-    if src < TF_BASE_ID:
-        far = []
-        for p in list_places(save):
-            if (p.x, p.y) == here or not p.name or port_size(save, p.id) < 1:
-                continue
-            try:
-                _plan(save, ship_id, p.id)
-            except ValueError:
-                continue
-            far.append(Destination(p.id, f"{p.name} (port {port_size(save, p.id)}, hex {p.x},{p.y})", "port"))
-        out += sorted(far, key=lambda d: d.label.lower())
-    return out
+    far = []
+    for p in list_places(save):
+        if (p.x, p.y) == here or not p.name or port_size(save, p.id) < 1:
+            continue
+        try:
+            _plan(save, ship_id, p.id)
+        except ValueError:
+            continue
+        far.append(Destination(p.id, f"{p.name} (port {port_size(save, p.id)}, hex {p.x},{p.y})", "port"))
+    return out + sorted(far, key=lambda d: d.label.lower())

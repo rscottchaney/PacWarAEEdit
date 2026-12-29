@@ -42,10 +42,10 @@ FIELDS = [
 ]
 FIELD_BY_NAME = {f.name: f for f in FIELDS}
 
-# Type labels read from the game executable; GUESSED_TYPES are not confirmed.
+# Type labels read from the game executable (15 "E", Escort, confirmed in game); GUESSED_TYPES are not confirmed.
 TYPES = {
     1: "CVB", 2: "CV", 3: "CVL", 4: "CVE", 5: "BB", 6: "BC", 7: "CB", 8: "CA", 9: "CL", 10: "CLAA",
-    11: "CS", 12: "DD", 17: "PF", 18: "KV", 19: "PC", 20: "PB", 21: "SC", 22: "PT", 23: "MTB",
+    11: "CS", 12: "DD", 15: "E", 17: "PF", 18: "KV", 19: "PC", 20: "PB", 21: "SC", 22: "PT", 23: "MTB",
     24: "MGB", 25: "ML", 26: "SS", 27: "SST", 28: "SSX", 29: "AMC", 30: "CM", 31: "CMc", 32: "DM",
     33: "DMS", 34: "AM", 35: "AS", 36: "AD", 37: "AV", 38: "AVD", 39: "AVP", 40: "AR", 41: "ARD",
     42: "AGP", 43: "AG", 44: "AO", 45: "AE", 46: "AGC", 47: "APA", 48: "LSI(L)", 49: "LSI(M)",

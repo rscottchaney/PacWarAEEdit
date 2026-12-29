@@ -3,13 +3,24 @@ import struct
 import tempfile
 import unittest
 
-from witpae import bases, landunits
+from witpae import bases, landunits, mapview, terrain
 from witpae.container import SaveFile
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 SAVE_015 = os.path.join(DATA_DIR, "going2_411210.pws")
 SECTION = landunits.LOCATION_SECTION
 RECORD = landunits.RECORD_SIZE
+
+
+def hex_data(cells):
+    """An all-land pwhexe.dat image; cells maps (x, y) to (terrain, edge byte)."""
+    data = bytearray(terrain.FILE_SIZE)
+    for i in range(terrain.COLUMNS * terrain.ROWS):
+        data[i * terrain.RECORD_SIZE + terrain.TERRAIN_OFFSET] = 2
+    for (x, y), (kind, edge) in cells.items():
+        start = (x * terrain.ROWS + y) * terrain.RECORD_SIZE
+        data[start + terrain.TERRAIN_OFFSET], data[start + terrain.EDGE_OFFSET] = kind, edge
+    return bytes(data)
 
 
 @unittest.skipUnless(os.path.exists(SAVE_015), "sample save missing")
@@ -506,19 +517,164 @@ class LandUnitTests(unittest.TestCase):
         before = bytes(self.sf[SECTION].data)
         index = bytes(self.sf[bases.INDEX_SECTION].data)
         japanese = next(p.id for p in bases.list_places(self.sf) if p.side_id == 0)
-        marching, not_arrived = self.units[6652], self.units[8]
-        self.assertEqual(marching.move_blocker, "on the march")
-        self.assertFalse(not_arrived.can_move)
+        not_arrived = self.units[8]
+        self.assertEqual(not_arrived.move_blocker, "not arrived")
         cases = [(self.units[5560], japanese),   # wrong side
                  (self.units[5560], 5639),       # a land unit, not a place
                  (self.units[5560], 0), (self.units[5560], -1), (self.units[5560], 18000),
                  (self.units[5560], True), (self.units[5560], "581"),
-                 (marching, 581), (not_arrived, 581)]
+                 (not_arrived, 581)]
         for unit, dest in cases:
             with self.assertRaises(ValueError, msg=str((unit.id, dest))):
                 unit.move_to(dest)
         self.assertEqual(bytes(self.sf[SECTION].data), before)
         self.assertEqual(bytes(self.sf[bases.INDEX_SECTION].data), index)
+
+
+    # ---- moves from the field, on the march and to hexes ------------------
+
+    def hex_state(self, u):
+        return (u.location_id, u._i16(landunits.X_OFFSET), u._i16(landunits.Y_OFFSET), u.target_id)
+
+    def pixel(self, u):
+        return struct.unpack_from("<2i", self.sf[bases.INDEX_SECTION].data, u.id * 20)
+
+    def states(self):
+        """One arrived unit in each state: field, march, no hex, loc type 0 (Allied) and aboard ship (any side)."""
+        out = {}
+        place_hexes = {(p.x, p.y) for p in bases.list_places(self.sf)}
+        for u in self.units.values():
+            if not u.arrived:
+                continue
+            if u._u8(landunits.EMBARKED_OFFSET) == 1:  # every embarked unit in this save is Japanese
+                key = "ship"
+            elif u.side != "Allied":
+                continue
+            elif u.location_id == 0:
+                at = (u._i16(36), u._i16(38))
+                if at == (0, 0):
+                    key = "nohex"
+                elif at in place_hexes:
+                    continue  # a move to its own hex would be a move to that place
+                else:
+                    key = "field"
+            elif u.on_march:
+                key = "march"
+            elif not u.at_place:
+                key = "other"
+            else:
+                continue
+            out.setdefault(key, u)
+        return out
+
+    def free_land_hex(self):
+        taken = {(p.x, p.y) for p in bases.list_places(self.sf)}
+        return next((x, y) for x in range(20, 200) for y in range(20, 180) if (x, y) not in taken)
+
+    def hexmap(self, *sea):
+        return terrain.HexMap(hex_data({h: (0, 0) for h in sea}))
+
+    def test_unit_states(self):
+        st = self.states()
+        self.assertEqual(set(st), {"field", "march", "ship", "nohex", "other"})
+        self.assertEqual(st["field"].move_blocker, "")
+        self.assertEqual(st["march"].move_blocker, "")
+        self.assertEqual(st["ship"].move_blocker, "aboard a ship")
+        self.assertEqual(st["nohex"].move_blocker, "no position on the map")
+        self.assertEqual(st["other"].move_blocker, "not at a base or town")
+        # The embarked flag decides, not the hex: a unit aboard can keep a real hex (seen in a game save).
+        field = st["field"]
+        field._data[field._offset + landunits.EMBARKED_OFFSET] = 1
+        self.assertEqual(field.move_blocker, "aboard a ship")
+        self.assertTrue(st["march"].on_march and not st["field"].on_march)
+
+    def test_move_to_hex_from_base(self):
+        u = self.units[5560]
+        x, y = self.free_land_hex()
+        u.move_to_hex(x, y, self.hexmap())
+        self.assertEqual(self.hex_state(u), (0, x, y, 0))
+        px, py = mapview.hex_to_pixel(x, y)
+        self.assertEqual(self.pixel(u), (px + 6 - 14, py + 5 + 9))  # Allied icon shift
+        v = {w.id: w for w in landunits.list_land_units(self.roundtrip())}[5560]
+        self.assertEqual(self.hex_state(v), (0, x, y, 0))
+        self.assertEqual(v.move_blocker, "")
+
+    def test_move_to_hex_japanese_pixel_shift(self):
+        u = next(w for w in self.units.values() if w.arrived and w.side == "Japanese" and w.at_place and not w.on_march)
+        x, y = self.free_land_hex()
+        u.move_to_hex(x, y, self.hexmap())
+        px, py = mapview.hex_to_pixel(x, y)
+        self.assertEqual(self.pixel(u), (px + 6 + 14, py + 5 + 9))
+
+    def test_move_from_field_to_hex_and_place(self):
+        u = self.states()["field"]
+        x, y = self.free_land_hex()
+        u.move_to_hex(x, y, self.hexmap())
+        self.assertEqual(self.hex_state(u), (0, x, y, 0))
+        u.move_to(581)  # a field unit may also go to a base
+        self.assertEqual(self.hex_state(u), (581, 158, 91, 581))
+        self.assertEqual(self.pixel(u), (6643, 3454))
+
+    def test_march_is_cancelled(self):
+        u = self.states()["march"]
+        self.assertNotEqual(u.target_id, 0)
+        x, y = self.free_land_hex()
+        u.move_to_hex(x, y, self.hexmap())
+        self.assertEqual(self.hex_state(u), (0, x, y, 0))
+        w = self.states()["march"]
+        self.assertTrue(w.on_march)
+        w.move_to(581)
+        self.assertEqual(self.hex_state(w), (581, 158, 91, 581))
+        self.assertFalse(w.on_march)
+
+    def test_own_place_in_hex_delegates_to_move_to(self):
+        u = self.units[5560]
+        sf2 = SaveFile.load(SAVE_015)
+        other = {w.id: w for w in landunits.list_land_units(sf2)}[5560]
+        other.move_to(581)
+        u.move_to_hex(158, 91, self.hexmap())
+        self.assertEqual(bytes(self.sf[SECTION].data), bytes(sf2[SECTION].data))
+        self.assertEqual(bytes(self.sf[bases.INDEX_SECTION].data), bytes(sf2[bases.INDEX_SECTION].data))
+        self.assertEqual(self.hex_state(u), (581, 158, 91, 581))
+
+    def test_move_to_hex_refusals_write_nothing(self):
+        before = bytes(self.sf[SECTION].data)
+        index = bytes(self.sf[bases.INDEX_SECTION].data)
+        st = self.states()
+        x, y = self.free_land_hex()
+        enemy = next(p for p in bases.list_places(self.sf) if p.side_id == 0)
+        hexes = self.hexmap((x, y + 1))
+        off_map = terrain.HexMap(hex_data({(x, y + 2): (2, 255)}))
+        field = st["field"]
+        here = (field._i16(36), field._i16(38))
+        cases = [(self.units[5560], x, y + 1, hexes, "not a land hex"),
+                 (self.units[5560], x, y + 2, off_map, "not a land hex"),
+                 (self.units[5560], -1, 5, hexes, "not a land hex"),
+                 (self.units[5560], 232, 5, hexes, "not a land hex"),
+                 (self.units[5560], enemy.x, enemy.y, hexes, "other side"),
+                 (field, here[0], here[1], hexes, "already in hex"),
+                 (st["ship"], x, y, hexes, "aboard a ship"),
+                 (st["other"], x, y, hexes, "not at a base or town"),
+                 (self.units[8], x, y, hexes, "not arrived")]
+        for unit, hx, hy, hexmap, text in cases:
+            with self.assertRaisesRegex(ValueError, text, msg=str((unit.id, hx, hy))):
+                unit.move_to_hex(hx, hy, hexmap)
+        self.assertEqual(bytes(self.sf[SECTION].data), before)
+        self.assertEqual(bytes(self.sf[bases.INDEX_SECTION].data), index)
+
+    def test_move_to_place_refusals_for_blocked_states(self):
+        before = bytes(self.sf[SECTION].data)
+        st = self.states()
+        for key in ("ship", "other"):
+            with self.assertRaises(ValueError, msg=key):
+                st[key].move_to(581)
+        self.assertEqual(bytes(self.sf[SECTION].data), before)
+
+    def test_lcu_status_helpers_keep_old_meaning(self):
+        # The march and not-at-a-base tests used by the LCU tabs do not follow move_blocker.
+        st = self.states()
+        self.assertTrue(st["march"].at_place and st["march"].on_march)
+        self.assertFalse(st["field"].at_place or st["ship"].at_place or st["other"].at_place)
 
 
 if __name__ == "__main__":

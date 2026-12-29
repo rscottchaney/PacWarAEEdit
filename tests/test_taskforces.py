@@ -3,7 +3,7 @@ import struct
 import tempfile
 import unittest
 
-from witpae import bases, shiprecords, taskforces
+from witpae import bases, mapview, shiprecords, taskforces, terrain
 from witpae.container import SaveFile
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
@@ -24,6 +24,15 @@ MS_FLAG = (TFS, (MINESWEEPERS - 14000) * TF_SIZE + FLAG)
 
 def u16(save, section, pos):
     return struct.unpack_from("<H", save[section].data, pos)[0]
+
+
+def hex_map(*not_sea):
+    """A pwhexe.dat image that is all sea except the given (x, y) hexes, which are land-only; an inland hex
+    list entry (x, y, 'edge') is off the map."""
+    data = bytearray(terrain.FILE_SIZE)
+    for x, y in not_sea:
+        data[(x * terrain.ROWS + y) * terrain.RECORD_SIZE + terrain.TERRAIN_OFFSET] = 2
+    return terrain.HexMap(bytes(data))
 
 
 def snapshot(save):
@@ -186,10 +195,10 @@ class TaskForceTests(unittest.TestCase):
                     if t.hex == hexxy and t.side == "Allied" and t.id != MINESWEEPERS}
         self.assertEqual({d.id for d in out if d.kind == "tf"}, expected)
         self.assertIn(PATROL, expected)
-        self.assertEqual([d for d in out if d.kind == "port"], [
-            taskforces.Destination(PEARL, "Pearl Harbor (port)", "port")])
+        self.assertEqual([d for d in out if d.kind == "port"][0],
+                         taskforces.Destination(PEARL, "Pearl Harbor (port)", "port"))
         self.assertEqual({d.id: d.label for d in out}[PATROL], "TF 14416 Pearl Harbor Patrol (1 ships)")
-        for d in out:  # every offer is movable, and the original is left alone
+        for d in out[:8] + out[-2:]:  # offers are movable (a sample, the list is long), and the original is left alone
             copy = SaveFile.from_bytes(self.sf.to_bytes())
             taskforces.move_ship(copy, ELLIOT, d.id)
             self.assert_consistent(copy)
@@ -204,7 +213,14 @@ class TaskForceTests(unittest.TestCase):
         self.assertEqual([d.label.lower() for d in ports], sorted(d.label.lower() for d in ports))
         midway = next(d for d in ports if d.label.startswith("Midway Island"))
         self.assertRegex(midway.label, r"^Midway Island \(port \d+, hex \d+,\d+\)$")
-        self.assertEqual(taskforces.destinations(self.sf, ELLIOT)[-1].id, PEARL)  # TF ships stay in their hex
+        # A ship in a TF is offered the same far ports as a docked one: its hex first, then the rest by name.
+        in_tf = taskforces.destinations(self.sf, ELLIOT)
+        tf_ports = [d for d in in_tf if d.kind == "port"]
+        self.assertEqual(tf_ports[0].id, PEARL)
+        self.assertEqual({d.id for d in tf_ports}, expected | {PEARL})
+        self.assertEqual([d.label.lower() for d in tf_ports[1:]], sorted(d.label.lower() for d in tf_ports[1:]))
+        self.assertIn("Midway Island (port", {d.id: d.label for d in tf_ports}[midway.id])
+        self.assertEqual([d.kind for d in in_tf], ["tf"] * (len(in_tf) - len(tf_ports)) + ["port"] * len(tf_ports))
 
     def test_no_destinations(self):
         self.assertEqual(taskforces.destinations(self.sf, LONE_SHIP), [])  # last ship of its TF
@@ -218,9 +234,6 @@ class TaskForceTests(unittest.TestCase):
     def test_refuse_different_hex(self):
         self.assertNotEqual(taskforces.TaskForce(self.sf, FAR_TF).hex, bases.place_hex(self.sf, PEARL))
         self.assert_refused(ELLIOT, FAR_TF, "same hex")
-        other_port = next(p.id for p in bases.list_places(self.sf)
-                          if (p.x, p.y) != bases.place_hex(self.sf, PEARL) and p.side_id == 1)
-        self.assert_refused(ELLIOT, other_port, "same hex")
         self.assert_refused(ZANE, FAR_TF, "same hex")
 
     def test_refuse_other_side(self):
@@ -228,7 +241,9 @@ class TaskForceTests(unittest.TestCase):
         self.assertEqual(taskforces.ship_side(self.sf, ELLIOT), "Japanese")
         self.assert_refused(ELLIOT, PEARL, "other side")
         self.assert_refused(ELLIOT, YMS, "other side")
-        self.assertEqual(taskforces.destinations(self.sf, ELLIOT), [])
+        # Only the Japanese side's ports are left (no Allied TF or port).
+        out = taskforces.destinations(self.sf, ELLIOT)
+        self.assertTrue(out and all(d.kind == "port" and bases.place_side_id(self.sf, d.id) == 0 for d in out))
 
     def test_refuse_enemy_port(self):
         enemy = next(p for p in bases.list_places(self.sf) if p.side_id == 0)
@@ -260,6 +275,8 @@ class TaskForceTests(unittest.TestCase):
         enemy = next(p.id for p in bases.list_places(self.sf)
                      if p.side_id == 0 and taskforces.port_size(self.sf, p.id) >= 1)
         self.assert_refused(ZANE, enemy, "other side")
+        self.assert_refused(ELLIOT, no_port.id, "has no port")  # a TF ship needs a port in a far hex too
+        self.assert_refused(ELLIOT, enemy, "other side")
 
     def test_move_port_to_far_port(self):
         far = next(p for p in bases.list_places(self.sf) if p.name == "Midway Island")
@@ -284,6 +301,26 @@ class TaskForceTests(unittest.TestCase):
         other = self.roundtrip()
         self.assert_consistent(other)
         self.assertEqual(taskforces.chain(other, far.id)[-1], ZANE)
+
+    def test_move_tf_ship_to_far_port(self):
+        far = next(p for p in bases.list_places(self.sf) if p.name == "Midway Island")
+        self.assertNotEqual((far.x, far.y), bases.place_hex(self.sf, MINESWEEPERS))
+        tf_ships = taskforces.chain(self.sf, MINESWEEPERS)
+        far_count = self.g(loc_at(far.id, COUNT))
+        before = snapshot(self.sf)
+        taskforces.move_ship(self.sf, ELLIOT, far.id)  # the flagship
+        self.assertEqual((self.g(ship_at(ELLIOT, BASE)), self.g(ship_at(ELLIOT, TASK_FORCE))), (far.id, 0))
+        self.assertEqual(taskforces.chain(self.sf, MINESWEEPERS), [s for s in tf_ships if s != ELLIOT])
+        self.assertEqual(taskforces.chain(self.sf, far.id)[-1], ELLIOT)
+        self.assertEqual(self.g(loc_at(far.id, COUNT)), far_count + 1)
+        self.assertEqual(self.g(MS_FLAG), tf_ships[-2])  # a new flagship
+        self.assertEqual(self.g(loc_at(MINESWEEPERS, COUNT)), len(tf_ships) - 1)
+        self.assertTrue(changes(self.sf, before))
+        self.assert_consistent(self.sf)
+        self.assert_consistent(self.roundtrip())
+        # Nothing of the TF's own position or orders moved.
+        for off in (bases.X_OFFSET, bases.Y_OFFSET, taskforces.LOC_DEST_OFFSET):
+            self.assertNotIn((LOCS, MINESWEEPERS * LOC_SIZE + off), changes(self.sf, before))
 
     def test_refuse_bad_ids(self):
         self.assert_refused(19999, PEARL, "not a ship")
@@ -513,6 +550,126 @@ class TaskForceTests(unittest.TestCase):
                 taskforces.set_destination(self.sf, tf_id, place)
         self.assertEqual(snapshot(self.sf), before)
 
+
+    # ---- moving a whole task force --------------------------------------
+
+    def tf_state(self, tf_id):
+        loc = self.sf[LOCS].data
+        base = tf_id * LOC_SIZE
+        i16 = lambda off: struct.unpack_from("<h", loc, base + off)[0]
+        return {"hex": (i16(36), i16(38)), "pixel": bases.place_pixel(self.sf, tf_id),
+                "dest": (taskforces._tf_u16(self.sf, tf_id, 56), taskforces._tf_u16(self.sf, tf_id, 58)),
+                "route": taskforces._tf_u16(self.sf, tf_id, 320), "loc_dest": i16(660),
+                "dest_hex": (i16(662), i16(664)), "dest_hex_copy": (i16(760), i16(762))}
+
+    def sea_tf(self):
+        """An Allied TF with ships whose hex holds no place."""
+        places = {(p.x, p.y) for p in bases.list_places(self.sf)}
+        return next(t for t in taskforces.list_task_forces(self.sf) if t.side == "Allied" and t.hex not in places)
+
+    def test_task_force_pixel_rule_matches_the_game(self):
+        # TFs with no orders; one under way is drawn between hexes (65 of these 78 sit on the rule exactly).
+        stopped = [t for t in taskforces.list_task_forces(self.sf)
+                   if not t.destination and not self.g(loc_at(t.id, taskforces.LOC_DEST_OFFSET))]
+        ok = sum(bases.place_pixel(self.sf, t.id) == tuple(v + d for v, d in zip(mapview.hex_to_pixel(*t.hex), (6, 5)))
+                 for t in stopped)
+        self.assertGreater(ok, 0.8 * len(stopped))
+
+    def test_move_task_force_to_sea_hex(self):
+        tf = self.sea_tf()
+        x, y = tf.hex[0] + 2, tf.hex[1]
+        orders_before = {off: taskforces._tf_u16(self.sf, tf.id, off) for off in (8, 54, 322, 349, 490)}
+        ships, flagship = tf.ships, tf.flagship
+        before = snapshot(self.sf)
+        taskforces.move_task_force(self.sf, tf.id, (x, y), hex_map())
+        px, py = mapview.hex_to_pixel(x, y)
+        self.assertEqual(self.tf_state(tf.id), {
+            "hex": (x, y), "pixel": (px + 6, py + 5), "dest": (0, 0), "route": 0, "loc_dest": 0,
+            "dest_hex": (x, y), "dest_hex_copy": (x, y)})
+        # Home port, mission, order flags, ships and flagship are as they were.
+        self.assertEqual({off: taskforces._tf_u16(self.sf, tf.id, off) for off in orders_before}, orders_before)
+        self.assertEqual((tf.ships, tf.flagship), (ships, flagship))
+        row, pix = tf.id * LOC_SIZE, tf.id * 20
+        allowed = {(LOCS, row + off) for off in (36, 38, 660, 662, 664, 760, 762)}
+        allowed |= {(0x12, pix + off) for off in (0, 2, 4, 6)}
+        allowed |= {(TFS, (tf.id - 14000) * TF_SIZE + off) for off in (56, 58, 320)}
+        self.assertEqual(changes(self.sf, before) - allowed, set())
+        self.assertIn((LOCS, row + 36), changes(self.sf, before))
+        self.assert_consistent(self.roundtrip())
+        self.assertEqual(taskforces.TaskForce(self.roundtrip(), tf.id).hex, (x, y))
+
+    def test_move_task_force_clears_orders(self):
+        tf = taskforces.TaskForce(self.sf, MINESWEEPERS)
+        far = next(p for p in bases.list_places(self.sf) if p.name == "Midway Island")
+        taskforces.set_destination(self.sf, MINESWEEPERS, far.id)
+        self.assertEqual(tf.destination, far.id)
+        taskforces.move_task_force(self.sf, MINESWEEPERS, (far.x + 1, far.y), hex_map())
+        state = self.tf_state(MINESWEEPERS)
+        self.assertEqual((state["dest"], state["route"], state["loc_dest"]), ((0, 0), 0, 0))
+        self.assertEqual(state["dest_hex"], (far.x + 1, far.y))
+        self.assertEqual(tf.destination, 0)
+
+    def test_move_task_force_to_own_port(self):
+        tf = self.sea_tf()
+        port = next(p for p in bases.list_places(self.sf) if p.name == "Midway Island")
+        home = taskforces.TaskForce(self.sf, tf.id).home_port
+        ships = tf.ships
+        taskforces.move_task_force(self.sf, tf.id, port.id, hex_map())
+        px, py = bases.place_pixel(self.sf, port.id)
+        state = self.tf_state(tf.id)
+        self.assertEqual((state["hex"], state["pixel"], state["dest"]), ((port.x, port.y), (px, py), (0, 0)))
+        self.assertEqual(taskforces.TaskForce(self.sf, tf.id).home_port, home)
+        # The ships are not docked: they stay in the TF chain.
+        self.assertEqual(taskforces.chain(self.sf, tf.id), ships)
+        self.assertEqual(self.g(ship_at(ships[0], BASE)), 0)
+        # A TF can also be moved by hex tuple onto an own port's hex.
+        other = self.sea_tf()
+        taskforces.move_task_force(self.sf, other.id, (port.x, port.y), hex_map())
+        self.assertEqual(taskforces.TaskForce(self.sf, other.id).hex, (port.x, port.y))
+
+    def test_move_task_force_from_a_port(self):
+        taskforces.move_task_force(self.sf, MINESWEEPERS, (60, 60), hex_map())
+        self.assertEqual(taskforces.TaskForce(self.sf, MINESWEEPERS).hex, (60, 60))
+        self.assertEqual(taskforces.chain(self.sf, PEARL), taskforces.chain(SaveFile.load(SAVE_015), PEARL))
+
+    def test_move_task_force_refusals_write_nothing(self):
+        tf = self.sea_tf()
+        enemy = next(p for p in bases.list_places(self.sf) if p.side_id == 0)
+        own = next(p for p in bases.list_places(self.sf) if p.side_id == 1 and p.name == "Midway Island")
+        x, y = tf.hex[0] + 2, tf.hex[1]
+        land = hex_map((x, y))
+        off_map = terrain.HexMap(bytes(terrain.FILE_SIZE)[:35] + b"\xff" + bytes(terrain.FILE_SIZE - 36))
+        empty = PATROL  # a TF whose ships are all gone
+        taskforces._put_loc(self.sf, empty, COUNT, 0)
+        taskforces._put_loc(self.sf, empty, LAST, 0)
+        inland = hex_map((own.x, own.y))
+        sea = hex_map()
+        cases = [(tf.id, (x, y), land, "no sea"),
+                 (tf.id, (0, 0), off_map, "no sea"),
+                 (tf.id, (232, 10), sea, "no sea"),
+                 (tf.id, (-1, 10), sea, "no sea"),
+                 (tf.id, (enemy.x, enemy.y), sea, "other side"),
+                 (tf.id, enemy.id, sea, "other side"),
+                 (tf.id, tf.hex, sea, "already in hex"),
+                 (tf.id, own.id, inland, "no sea"),
+                 (tf.id, 0, sea, "not a base or town"),
+                 (tf.id, "584", sea, "not a valid"),
+                 (tf.id, (1, 2, 3), sea, "not a hex"),
+                 (tf.id, (1.5, 2), sea, "not a hex"),
+                 (empty, (x, y), sea, "no ships"),
+                 (584, (x, y), sea, "not a task force")]
+        for tf_id, dest, hexmap, text in cases:
+            before = snapshot(self.sf)
+            with self.assertRaisesRegex(ValueError, text, msg=str((tf_id, dest))):
+                taskforces.move_task_force(self.sf, tf_id, dest, hexmap)
+            self.assertEqual(snapshot(self.sf), before, (tf_id, dest))
+
+    def test_move_task_force_to_current_port_hex_refused(self):
+        taskforces.TaskForce(self.sf, MINESWEEPERS)
+        before = snapshot(self.sf)
+        with self.assertRaisesRegex(ValueError, "already in hex"):
+            taskforces.move_task_force(self.sf, MINESWEEPERS, PEARL, hex_map())
+        self.assertEqual(snapshot(self.sf), before)
 
 if __name__ == "__main__":
     unittest.main()

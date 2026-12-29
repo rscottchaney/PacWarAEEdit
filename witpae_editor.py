@@ -9,6 +9,7 @@ import base64
 import datetime
 import math
 import os
+import re
 import struct
 import sys
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from witpae import (aircraft, airgroups, airproduction, airrest, alerts, bases, chart, combat, events, factories, history, inconsistencies, industry, intel, landunits, lcuproduction, lcutargets, leaders, losses, mapview, minefields,
                     pilotpool, planeart, regions, reports, shipproduction, shipratings, shiprecords, shiprepair, ships,
-                    taskforces, victory, withdrawals)
+                    taskforces, terrain, victory, withdrawals)
 from witpae.container import SaveFile, SaveFormatError
 from witpae.fileio import is_pbem, save_with_backup
 
@@ -1234,6 +1235,9 @@ def _set_dpi_aware():
         pass  # already set (E_ACCESSDENIED), e.g. by a manifest
 
 
+HEX_TEXT = re.compile(r"^(\d{1,3})\s*[, ]\s*(\d{1,3})$")
+
+
 class EditorApp:
     def __init__(self, root):
         self.root = root
@@ -1322,6 +1326,7 @@ class EditorApp:
         self.pool_vars = {}
         self.place_ids = {}
         self.place_labels = {}
+        self.hex_maps = {}
         self.device_ids = {}
         self.device_labels = {}
         self.aircraft_ids = {}
@@ -2788,6 +2793,9 @@ class EditorApp:
             self.tf_info_labels[name] = ttk.Label(right, textvariable=self.tf_info[name])
             self.tf_info_labels[name].grid(row=row, column=1, sticky="w", padx=(8, 0))
             row += 1
+        self.tf_whole_var, self.tf_whole_box, self.tf_whole_button, self.tf_whole_note = self._build_move_row(
+            right, row, self.move_tf, typed=True, label="Move task force to")
+        row += 3
         orders = ttk.LabelFrame(right, text="Orders", padding=4)
         orders.grid(row=row, column=0, columnspan=2, sticky="we", pady=(4, 0))
         self.tf_mission_var = tk.StringVar()
@@ -3329,7 +3337,7 @@ class EditorApp:
             side="left")
         row += 1
         self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note = self._build_move_row(
-            right, row, self.move_unit)
+            right, row, self.move_unit, typed=True)
         self.unit_leader = self._build_leader(
             right, self.apply_unit_leader, pady=0,
             suited=lambda: self.unit_current is not None and self.units[self.unit_current].type != "HQ")
@@ -3423,19 +3431,24 @@ class EditorApp:
         ttk.Label(right, text="Double-click a leader to jump to the unit.", foreground="gray").grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-    def _build_move_row(self, parent, row, command):
-        """Destination box, Move button and a gray note for why moving is not possible."""
-        ttk.Label(parent, text="Move to").grid(row=row, column=0, sticky="w", pady=(8, 2))
+    def _build_move_row(self, parent, row, command, typed=False, label="Move to"):
+        """Destination box, Move button and a gray note for why moving is not possible.
+
+        With typed=True the box also takes typed text (map coordinates) and Enter presses Move.
+        """
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=(8, 2))
         var = tk.StringVar()
-        box = ttk.Combobox(parent, textvariable=var, state="readonly", width=24)
+        box = ttk.Combobox(parent, textvariable=var, state="normal" if typed else "readonly", width=24)
         box.grid(row=row, column=1, padx=(8, 0), pady=(8, 2))
+        if typed:
+            box.bind("<Return>", lambda e: command())
         button = ttk.Button(parent, text="Move", command=command)
         button.grid(row=row + 1, column=0, columnspan=2, pady=2)
         note = tk.StringVar()
         ttk.Label(parent, textvariable=note, foreground="gray40").grid(row=row + 2, column=0, columnspan=2, sticky="w")
         return var, box, button, note
 
-    def _show_move(self, record, var, box, button, note):
+    def _show_move(self, record, var, box, button, note, typed=False, places=("base or town", "bases and towns")):
         """Fill the destination box for a record, or disable it and say why it cannot move."""
         if record is None or not record.can_move:
             var.set("")
@@ -3443,9 +3456,9 @@ class EditorApp:
             button.state(["disabled"])
             note.set(f"Cannot move: {record.move_blocker}" if record is not None else "")
             return
-        box.configure(values=self.place_labels.get(record.side, []), state="readonly")
+        box.configure(values=self.place_labels.get(record.side, []), state="normal" if typed else "readonly")
         button.state(["!disabled"])
-        note.set("")
+        note.set(self._hex_note(places) if typed else "")
         var.set("")
 
     def _build_factories(self, parent):
@@ -3961,6 +3974,33 @@ class EditorApp:
             dirs.insert(0, os.path.join(os.path.dirname(os.path.abspath(self.path)), "..", "ART"))
         return [os.path.normpath(d) for d in dirs]
 
+    def _game_dirs(self):
+        """Folders that may hold the game's data files: the game folder (beside the save folder), then ours."""
+        dirs = [os.path.join(HERE, "..")]
+        if self.path:
+            dirs.insert(0, os.path.join(os.path.dirname(os.path.abspath(self.path)), ".."))
+        return [os.path.normpath(d) for d in dirs]
+
+    def _hex_map(self):
+        """(HexMap, "") from the game's pwhexe.dat, else (None, why not). Read once per file."""
+        path = terrain.find_hex_file(self._game_dirs())
+        if path is None:
+            return None, f"{terrain.FILE_NAME} not found"
+        if path not in self.hex_maps:
+            try:
+                self.hex_maps[path] = (terrain.HexMap.load(path), "")
+            except (OSError, ValueError) as exc:
+                self.hex_maps[path] = (None, f"{terrain.FILE_NAME} cannot be read: {exc}")
+        return self.hex_maps[path]
+
+    def _hex_note(self, places=("base or town", "bases and towns")):
+        hexmap, why = self._hex_map()
+        if hexmap is None:
+            if places[1] is None:  # the coast check needs the file even for a port
+                return f"Task force moves are unavailable: {why}"
+            return f"Moves to a hex are unavailable: {why} ({places[1]} still work)"
+        return f"Choose a {places[0]}, or type a hex such as 112,44"
+
     def _plane_image(self, a):
         key = (a.side_id, a.bitmap)
         if key not in self.plane_images:
@@ -4458,6 +4498,7 @@ class EditorApp:
             self.show_tf_move(None)
             self.show_tf_add(None)
             self.show_tf_orders(None)
+            self._show_move(None, self.tf_whole_var, self.tf_whole_box, self.tf_whole_button, self.tf_whole_note)
             return
         self.tf_title.set(f"{tf.name} (TF {tf.id})")
         self.tf_info["hex"].set("{},{}".format(*tf.hex))
@@ -4483,6 +4524,8 @@ class EditorApp:
         self.show_tf_move(self.tf_ship_current)
         self.show_tf_add(tf)
         self.show_tf_orders(tf)
+        self._show_move(tf, self.tf_whole_var, self.tf_whole_box, self.tf_whole_button, self.tf_whole_note,
+                        typed=True, places=("port", None))
 
     def show_tf_orders(self, tf):
         """Fill the Orders box: current values and the home port list for the TF's side."""
@@ -4637,6 +4680,27 @@ class EditorApp:
         index = self.tf_add_box.current()
         if index >= 0:
             self._move_ship_to(self.tf_add_ships[index], self.tf_current)
+
+    def move_tf(self):
+        if self.tf_current is None:
+            return
+        hexmap, why = self._hex_map()
+        if hexmap is None:  # a port needs the coast check as well
+            messagebox.showerror("Cannot move task force", f"Task force moves are unavailable: {why}.")
+            return
+        dest = self._typed_destination(self.tf_whole_var.get(), "port")
+        if dest is None:
+            return
+        tf = self.taskforces[self.tf_current]
+        before = tf.hex
+        try:
+            taskforces.move_task_force(self.save, tf.id, dest, hexmap)
+        except ValueError as exc:
+            messagebox.showerror("Cannot move task force", str(exc))
+            return
+        if tf.hex != before:
+            self._map_data_changed()
+            self._tf_edited([tf.id], [])
 
     def _tf_quick(self, action, title):
         if self.tf_current is None:
@@ -4875,9 +4939,16 @@ class EditorApp:
         self._move(g, dest, self.groups_edited, self.refresh_group_list, self.show_group)
 
     def _move(self, record, dest, edited, refresh, show):
+        """Move a unit or group to a place id, or a land unit to an (x, y) hex tuple; mark it edited if it changed."""
+        # Land units compare the whole position: a marching unit sent to its own place still changes.
+        where = lambda: getattr(record, "position", record.location_id)
         try:
-            changed = dest != record.location_id
-            record.move_to(dest)
+            old = where()
+            if isinstance(dest, tuple):
+                record.move_to_hex(*dest, self._hex_map()[0])
+            else:
+                record.move_to(dest)
+            changed = where() != old
         except ValueError as exc:
             messagebox.showerror("Cannot move", str(exc))
             return
@@ -5332,7 +5403,8 @@ class EditorApp:
         self.unit_info_labels["required"].configure(foreground="red" if u.supplies_short else "")
         self.unit_info["support"].set(str(u.support))
         self.unit_info["support_required"].set(str(u.support_required))
-        self._show_move(u, self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note)
+        self._show_move(u, self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note,
+                        typed=True)
         self.show_unit_equipment(u)
         self._show_add_equipment(u)
         self.show_leader(self.unit_leader, airgroups.get_leader(self.save, u.leader_id))
@@ -5341,11 +5413,25 @@ class EditorApp:
         if self.unit_current is None:
             return
         u = self.units[self.unit_current]
-        dest = self.place_ids.get(self.unit_move_var.get())
-        if dest is None:
-            messagebox.showerror("Cannot move", "Choose a destination first.")
-            return
-        self._move(u, dest, self.units_edited, self.refresh_unit_list, self.show_unit)
+        dest = self._typed_destination(self.unit_move_var.get(), "base or town")
+        if dest is not None:
+            self._move(u, dest, self.units_edited, self.refresh_unit_list, self.show_unit)
+
+    def _typed_destination(self, text, places):
+        """A place id for a place label, an (x, y) tuple for typed coordinates, else None after an error dialog."""
+        text = text.strip()
+        dest = self.place_ids.get(text)
+        if dest is not None:
+            return dest
+        match = HEX_TEXT.match(text)
+        if match is None:
+            messagebox.showerror("Cannot move", f"Choose a {places}, or type a hex such as 112,44.")
+            return None
+        hexmap, why = self._hex_map()
+        if hexmap is None:
+            messagebox.showerror("Cannot move", f"Moves to a hex are unavailable: {why}.")
+            return None
+        return int(match.group(1)), int(match.group(2))
 
     def show_unit_equipment(self, u):
         if u is None:

@@ -12,7 +12,7 @@ a ship and read 100 when complete. A unit is aboard a ship when the u8 at 1115 i
 location 0, so its position is its ship's (mapview.ship_hex).
 
 Status: Aboard ship when embarked, else On the march when the unit's hex is not its location's hex (the editor's
-"on the march" test, landunits.LandUnit.move_blocker), else Preparing. Distance is the straight hex distance to the
+"on the march" test, landunits.LandUnit.on_march), else Preparing. Distance is the straight hex distance to the
 target, ignoring terrain and sea. Nothing here writes to the save.
 
 A unit loaded on several ships is stored as one record per ship: the original id plus fragment records (ids 10000 and
@@ -28,13 +28,12 @@ from collections import namedtuple
 from . import bases, landunits, mapview, shiprecords
 
 PREP_OFFSET = 104  # u8, 0-100
-EMBARKED_OFFSET = 1115  # u8, 1 = aboard a ship
+EMBARKED_OFFSET = landunits.EMBARKED_OFFSET  # u8, 1 = aboard a ship
 SHIP_OFFSET = 666  # u16 ship id when embarked
 
 PREPARING, MARCHING, ABOARD = "Preparing", "On the march", "Aboard ship"
 STATUSES = (PREPARING, MARCHING, ABOARD)
 PREP_COMPLETE = 100
-MARCH_BLOCKER = "on the march"
 
 TargetRow = namedtuple("TargetRow", "unit_id name side status location prep target_id target_name target_side enemy "
                                     "x y distance")
@@ -62,7 +61,7 @@ def _row(save, u, ship_names, sides):
             location = u.location_name
         else:
             location = f"hex {pos[0]},{pos[1]}" if pos else "unknown"
-        status = MARCHING if u.move_blocker == MARCH_BLOCKER else PREPARING
+        status = MARCHING if u.on_march else PREPARING
     if target not in sides:
         sides[target] = _side_name(save, target)
     target_side = sides[target]
