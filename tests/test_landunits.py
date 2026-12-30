@@ -280,6 +280,18 @@ class LandUnitTests(unittest.TestCase):
         self.assertEqual(landunits.aviation_support_at(self.sf, 1153, "Japanese"), (0, 0))
         self.assertEqual(landunits.aviation_support_at(self.sf, 5639, "Allied"), (0, 0))  # not a place
 
+    def test_aviation_support_by_place_matches_per_place_totals(self):
+        totals = landunits.aviation_support_by_place(self.sf)
+        for loc, side in ((1153, "Allied"), (868, "Allied"), (871, "Allied")):
+            self.assertEqual(totals[(loc, side)], landunits.aviation_support_at(self.sf, loc, side))
+        self.assertNotIn((1153, "Japanese"), totals)
+
+    def test_nation_id(self):
+        self.assertEqual(self.units[7225].nation_id, 13)  # 155th PVO AA Bn, under Soviet Far East Cmd
+        self.assertEqual(self.units[5639].nation_id, 5)  # 1/153rd Infantry, USA
+        sides = {u.side for u in self.units.values() if u.nation_id == 13}
+        self.assertEqual(sides, {"Allied"})
+
     def test_aviation_support_at_counts_disabled_at_most_to_zero(self):
         # Madras (871): 29 Aviation Support with 31 disabled counts as 0, not -2.
         self.assertEqual(landunits.aviation_support_at(self.sf, 871, "Allied"), (0, 4))

@@ -36,6 +36,9 @@ SUPPLIES_REQUIRED_OFFSET = 540
 # Matched the screen for 2 of 3 units, the third was off by a few.
 SUPPORT_REQUIRED_OFFSET = 548
 SUPPORT_OFFSET = 552
+# u8 nation, same codes as ships and aircraft (witpae.nations): all 554 units under the Soviet
+# commands hold 13, the Japanese only 1 (IJA) and 2 (IJN).
+NATION_OFFSET = 814
 DAYS_OFFSET = 564  # i16 days to arrival; 0 = arrived (or no date), 9999 / 19999 / 29999 = not scheduled
 
 # fmt is a struct code: B = u8, i = i32.
@@ -163,6 +166,10 @@ class LandUnit(Record):
     def supplies_short(self):
         """True when the unit holds fewer supplies than the game's stored requirement (red in game)."""
         return self.get("supplies") < self.supplies_required
+
+    @property
+    def nation_id(self):
+        return self._u8(NATION_OFFSET)
 
     @property
     def supplies_required(self):
@@ -443,17 +450,28 @@ def aviation_support_at(save, loc_id, side):
     """
     if not is_place(save, loc_id):
         return 0, 0
-    active = 0
+    return aviation_support_by_place(save).get((loc_id, side), (0, 0))
+
+
+def aviation_support_by_place(save):
+    """Return {(loc_id, side): (active, aircraft)} in one pass, as aviation_support_at gives per place.
+
+    Keys are every location holding an arrived unit or air group of that side, places or not;
+    aviation_support_at drops the ones that are not a base or town.
+    """
+    totals = {}
     for unit in list_land_units(save):
-        if unit.location_id != loc_id or not unit.arrived or unit.side != side:
+        if not unit.arrived:
             continue
+        entry = totals.setdefault((unit.location_id, unit.side), [0, 0])
         for k in range(SLOTS):
             if unit._i16(DEVICE_OFFSET + 2 * k) == AVIATION_SUPPORT_DEVICE:
                 # The game's saves sometimes hold more disabled than present; that never counts below 0.
-                active += max(0, unit._i16(COUNT_OFFSET + 2 * k) - unit._i16(DISABLED_OFFSET + 2 * k))
-    aircraft = sum(g.planes for g in list_airgroups(save)
-                   if g.arrived and g.location_id == loc_id and g.side == side)
-    return active, aircraft
+                entry[0] += max(0, unit._i16(COUNT_OFFSET + 2 * k) - unit._i16(DISABLED_OFFSET + 2 * k))
+    for g in list_airgroups(save):
+        if g.arrived:
+            totals.setdefault((g.location_id, g.side), [0, 0])[1] += g.planes
+    return {key: tuple(value) for key, value in totals.items()}
 
 
 def available_devices(save):

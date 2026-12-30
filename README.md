@@ -291,6 +291,7 @@ game-style HQ names.
 | HQ, target, supplies required (recalculated by the game), the device of an existing slot, TOE device and TOE count | verified, read-only |
 | Not-arrived units (reinforcements and units not yet scheduled: days to arrival, i16 at 564, not 0) are dimmed in the list, and a shortage is not flagged for them there; "Active only" beside the Side filter hides them | display only |
 | Supply shortage: units whose supplies are below supplies required are listed in red with the Supplies cell reading "have / required" (e.g. 271 / 277; the column still sorts on supplies), and the detail panel shows the requirement in red with "(short)", as the game's unit screen does | display only; uses the stored requirement, so it updates when supplies are edited |
+| List filters under Search and Side (ticked boxes combine, and combine with Search, Side and Active only): Supplies short (supplies below supplies required, as in red above), Support short (Support required (estimate) above the unit's support), Aviation support short (units at a base or town where the row Aviation support at location is short), each showing arrived units only; No Soviets hides units of nation 13 | display only; the nation is a u8 at 814 of the location record, same codes as ships and aircraft (all units under the Soviet commands hold 13, Japanese units only 1 IJA and 2 IJN) |
 | Types HQ, INF, ART, ENG, CD verified; AA and ARM are guesses ending in `?` | read-only |
 
 Load cost and AV are computed by the game.
