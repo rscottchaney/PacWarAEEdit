@@ -125,6 +125,14 @@ UNIT_COLUMNS = [
     ("supplies", "Supplies", 95, True, lambda u: u.get("supplies")),
 ]
 UNIT_COLUMN_BY_ID = {c[0]: c for c in UNIT_COLUMNS}
+UNIT_FILTERS = [("supplies", "Supplies short"), ("support", "Support short"),
+                ("aviation", "Aviation support short"), ("no_soviets", "No Soviets")]
+SOVIET_NATION = 13  # witpae.nations code, land unit nation at u8 814
+
+
+def _short(have_need):
+    """True for a (have, need) pair that falls short."""
+    return have_need[0] < have_need[1]
 # Cell text where it differs from the sort value: a short unit's supplies read "have / required".
 UNIT_TEXT = {"supplies": lambda u: f"{u.get('supplies')} / {u.supplies_required}" if u.arrived and u.supplies_short
              else u.get("supplies")}
@@ -3248,6 +3256,14 @@ class EditorApp:
         self.unit_active_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Active only", variable=self.unit_active_var,
                         command=self.refresh_unit_list).pack(side="left", padx=4)
+        # Shortage filters; each keeps only arrived units, and ticked filters combine.
+        filters = ttk.Frame(left)
+        filters.pack(side="top", fill="x")
+        self.unit_filter_vars = {}
+        for key, text in UNIT_FILTERS:
+            self.unit_filter_vars[key] = tk.BooleanVar(value=False)
+            ttk.Checkbutton(filters, text=text, variable=self.unit_filter_vars[key],
+                            command=self.refresh_unit_list).pack(side="left", padx=(0, 8))
 
         box = ttk.LabelFrame(left, text="Equipment", padding=4)
         box.pack(side="bottom", fill="x", pady=(6, 0))
@@ -5359,6 +5375,7 @@ class EditorApp:
         rows = [u for u in self.units.values()
                 if needle in u.display_name.lower() and (side == "All" or u.side == side)
                 and (u.arrived or not self.unit_active_var.get())]
+        rows = self._filter_units(rows)
         rows.sort(key=self._unit_sort_key, reverse=self.unit_sort_reverse)
         for u in rows:
             # Text colour: dimmed while not arrived (a shortage is not shown then), else red when short.
@@ -5369,6 +5386,23 @@ class EditorApp:
                                   tags=tags)
         if selected is not None and self.unit_tree.exists(str(selected)):
             self.unit_tree.selection_set(str(selected))
+
+    def _filter_units(self, rows):
+        on = {key for key, var in self.unit_filter_vars.items() if var.get()}
+        if "no_soviets" in on:
+            rows = [u for u in rows if u.nation_id != SOVIET_NATION]
+        if on & {"supplies", "support", "aviation"}:
+            rows = [u for u in rows if u.arrived]
+        if "supplies" in on:
+            rows = [u for u in rows if u.supplies_short]
+        if "support" in on:
+            rows = [u for u in rows if _short(u.support_estimate())]
+        if "aviation" in on and rows:
+            # Same test as the detail's "Aviation support at location": fewer active squads than aircraft.
+            totals = landunits.aviation_support_by_place(self.save)
+            rows = [u for u in rows if landunits.is_place(self.save, u.location_id)
+                    and _short(totals.get((u.location_id, u.side), (0, 0)))]
+        return rows
 
     def sort_units_by(self, col):
         self.unit_sort_reverse = (not self.unit_sort_reverse) if col == self.unit_sort_col else False

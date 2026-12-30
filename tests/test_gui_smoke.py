@@ -1337,6 +1337,51 @@ class GuiSmokeTests(unittest.TestCase):
                 refresh()
                 self.assertEqual(len(tree.get_children()), len(rows))
 
+    def test_land_unit_shortage_and_soviet_filters(self):
+        import witpae_editor
+        from witpae import landunits
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        units = app.units
+        everything = {int(i) for i in app.unit_tree.get_children()}
+        self.assertEqual(len(everything), len(units))
+        totals = landunits.aviation_support_by_place(app.save)
+
+        def shown(**on):
+            for key, var in app.unit_filter_vars.items():
+                var.set(on.get(key, False))
+            app.refresh_unit_list()
+            return {int(i) for i in app.unit_tree.get_children()}
+
+        supplies = shown(supplies=True)
+        self.assertIn(3447, supplies)  # 271 of 277
+        self.assertNotIn(5639, supplies)  # 99 of 89
+        self.assertNotIn(6652, supplies)  # short but not arrived
+        self.assertEqual(supplies, {u.id for u in units.values() if u.arrived and u.supplies_short})
+        support = shown(support=True)
+        self.assertNotIn(56, support)  # 95 for 19
+        self.assertNotIn(6684, support)  # none for 121, but not arrived
+        self.assertEqual(support, {u.id for u in units.values()
+                                   if u.arrived and u.support_estimate()[0] < u.support_estimate()[1]})
+        aviation = shown(aviation=True)
+        # Djojakarta 1153 has 4 active for 11 aircraft.
+        self.assertIn(5902, aviation)
+        self.assertNotIn(5639, aviation)  # not at a base
+        self.assertEqual(aviation, {u.id for u in units.values()
+                                    if u.arrived and landunits.is_place(app.save, u.location_id)
+                                    and witpae_editor._short(totals.get((u.location_id, u.side), (0, 0)))})
+        no_soviets = shown(no_soviets=True)
+        self.assertNotIn(7225, no_soviets)  # 155th PVO AA Bn
+        self.assertIn(5639, no_soviets)
+        self.assertEqual(len(no_soviets), len(everything) - sum(1 for u in units.values() if u.nation_id == 13))
+        both = shown(supplies=True, no_soviets=True)  # ticked filters combine
+        self.assertEqual(both, supplies & no_soviets)
+        app.unit_side_var.set("Japanese")
+        app.refresh_unit_list()
+        self.assertTrue(all(units[int(i)].side == "Japanese" for i in app.unit_tree.get_children()))
+        app.unit_side_var.set("All")
+        self.assertEqual(shown(), everything)
+
     def test_land_unit_supplies_short_highlight(self):
         import witpae_editor
         app = witpae_editor.EditorApp(self.root)
