@@ -543,6 +543,105 @@ class LandUnitTests(unittest.TestCase):
         self.assertEqual(bytes(self.sf[bases.INDEX_SECTION].data), index)
 
 
+    # ---- operations mode --------------------------------------------------
+
+    def record(self, u):
+        return bytes(u._data[u._offset:u._offset + RECORD])
+
+    def poke(self, u, offset, value):
+        u._data[u._offset + offset] = value
+
+    def ready(self):
+        """Arrived, unblocked units with a map position, grouped by (side, hex)."""
+        groups = {}
+        for u in self.units.values():
+            if not u.op_mode_blocker and u.map_hex is not None:
+                groups.setdefault((u.side, u.map_hex), []).append(u)
+        return groups
+
+    def test_op_mode_labels(self):
+        for code, label in ((0, "Combat"), (1, "Move"), (2, "Strategic"), (4, "Rest/Training")):
+            u = next(u for u in self.units.values() if u.arrived and u.op_mode_id == code)
+            self.assertEqual(u.op_mode, label)
+        u = self.units[5639]
+        for code, pursuit, label in ((3, 0, "Reserve"), (3, 1, "Reserve (pursuit)"), (5, 0, "5?")):
+            self.poke(u, landunits.OP_MODE_OFFSET, code)
+            self.poke(u, landunits.PURSUIT_OFFSET, pursuit)
+            self.assertEqual((u.op_mode_id, u.pursuit, u.op_mode), (code, bool(pursuit), label))
+
+    def test_op_mode_blockers_write_nothing(self):
+        u = self.units[5639]
+        self.poke(u, landunits.OP_MODE_OFFSET, 0)
+        self.assertEqual((u.op_mode_blocker, u.pack_days), ("", 0))
+        self.assertEqual(self.units[8].op_mode_blocker, "not arrived")
+        for offset, value, reason in ((landunits.EMBARKED_OFFSET, 1, "aboard a ship"),
+                                      (landunits.OP_MODE_OFFSET, 2, "in Strategic mode"),
+                                      (landunits.PACK_DAYS_OFFSET, 2, "packing or unpacking"),
+                                      (landunits.OP_MODE_OFFSET, 5, "mode 5 is not known")):
+            old = u._data[u._offset + offset]
+            self.poke(u, offset, value)
+            self.assertEqual(u.op_mode_blocker, reason)
+            before = self.record(u)
+            with self.assertRaisesRegex(ValueError, reason):
+                u.set_op_mode("Move")
+            self.assertEqual(self.record(u), before)
+            self.poke(u, offset, old)
+        before = self.record(u)
+        with self.assertRaisesRegex(ValueError, "not a mode"):
+            u.set_op_mode("Strategic")
+        self.assertEqual(self.record(u), before)
+
+    def test_set_op_mode_writes_only_mode_and_pursuit(self):
+        u = next(g for g in self.ready().values() if len(g) > 1)[0]
+        self.poke(u, landunits.OP_MODE_OFFSET, 0)
+        for label, code, pursuit in (("Reserve (pursuit)", 3, 1), ("Reserve", 3, 0), ("Move", 1, 0),
+                                     ("Rest/Training", 4, 0), ("Combat", 0, 0)):
+            expected = bytearray(self.record(u))
+            expected[landunits.OP_MODE_OFFSET], expected[landunits.PURSUIT_OFFSET] = code, pursuit
+            self.assertTrue(u.set_op_mode(label))
+            self.assertEqual(self.record(u), bytes(expected))
+            self.assertFalse(u.set_op_mode(label))
+        u.set_op_mode("Move")
+        loaded = {x.id: x for x in landunits.list_land_units(self.roundtrip())}
+        self.assertEqual(loaded[u.id].op_mode, "Move")
+
+    def test_reserve_needs_company_in_the_hex(self):
+        u = next(g for g in self.ready().values() if len(g) == 1)[0]
+        before = self.record(u)
+        for label in ("Reserve", "Reserve (pursuit)"):
+            with self.assertRaisesRegex(ValueError, "no other friendly"):
+                u.set_op_mode(label)
+        self.assertEqual(self.record(u), before)
+        first, second = next(g for g in self.ready().values() if len(g) == 2)
+        self.poke(second, landunits.EMBARKED_OFFSET, 1)  # a unit aboard a ship is no company
+        self.poke(first, landunits.OP_MODE_OFFSET, 0)
+        with self.assertRaises(ValueError):
+            first.set_op_mode("Reserve")
+        self.poke(second, landunits.EMBARKED_OFFSET, 0)
+        self.assertTrue(first.set_op_mode("Reserve"))
+
+    def test_set_op_mode_in_hex(self):
+        group = next(g for g in self.ready().values() if len(g) >= 4)
+        unit, strategic, packing, aboard = group[:4]
+        for u in group:
+            self.poke(u, landunits.OP_MODE_OFFSET, 1)
+        self.poke(strategic, landunits.OP_MODE_OFFSET, 2)
+        self.poke(packing, landunits.PACK_DAYS_OFFSET, 2)
+        self.poke(aboard, landunits.EMBARKED_OFFSET, 1)
+        data = bytes(self.sf[SECTION].data)
+        for label in ("Reserve", "Reserve (pursuit)"):
+            with self.assertRaisesRegex(ValueError, "non-reserve"):
+                landunits.set_op_mode_in_hex(self.sf, unit, label)
+        self.assertEqual(bytes(self.sf[SECTION].data), data)
+        changed, skipped = landunits.set_op_mode_in_hex(self.sf, unit, "Combat")
+        self.assertEqual({u.id for u in changed}, {u.id for u in group} - {strategic.id, packing.id, aboard.id})
+        self.assertEqual({(u.id, why) for u, why in skipped},
+                         {(strategic.id, "in Strategic mode"), (packing.id, "packing or unpacking")})
+        self.assertEqual((strategic.op_mode_id, packing.op_mode_id, aboard.op_mode_id), (2, 1, 1))
+        diff = [i for i, (a, b) in enumerate(zip(data, self.sf[SECTION].data)) if a != b]
+        self.assertEqual(diff, sorted(u.id * RECORD + landunits.OP_MODE_OFFSET for u in changed))
+        self.assertEqual(landunits.set_op_mode_in_hex(self.sf, unit, "Combat")[0], [])
+
     # ---- moves from the field, on the march and to hexes ------------------
 
     def hex_state(self, u):

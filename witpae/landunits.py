@@ -28,6 +28,18 @@ LEADER_OFFSET = 128  # u16 leader id; 0 = none (see leaders.LOCATION_LEADER_OFFS
 LOCATION_OFFSET = 86
 EMBARKED_OFFSET = 1115  # u8, 1 = aboard a ship (see lcutargets)
 TARGET_OFFSET = 102
+# Operations mode. Verified against the game's unit screen (save 066): changing Rest to Reserve in
+# game wrote only the mode and pursuit bytes, while a change to Strategic also set the pack bytes.
+OP_MODE_OFFSET = 906  # u8, see OP_MODES; the game also sets other codes itself (e.g. disorganized)
+PURSUIT_OFFSET = 843  # u8, 1 = Reserve (Pursuit); 0 otherwise, also on every non-reserve unit
+PACK_DAYS_OFFSET = 954  # u8, days of packing or unpacking left
+PACK_FLAG_OFFSET = 1094  # u8, 128 + pack days when packing starts; never written, the day rule is unknown
+STRATEGIC_MODE = 2
+RESERVE_MODE = 3
+OP_MODES = {0: "Combat", 1: "Move", STRATEGIC_MODE: "Strategic", RESERVE_MODE: "Reserve", 4: "Rest/Training"}
+# Modes that need no pack delay: label -> (mode code, pursuit flag).
+SETTABLE_MODES = {"Combat": (0, 0), "Move": (1, 0), "Reserve": (RESERVE_MODE, 0),
+                  "Reserve (pursuit)": (RESERVE_MODE, 1), "Rest/Training": (4, 0)}
 # A unit's map icon sits beside its place: left for Allied, right for Japanese (all but
 # 23 of 1725 placed units). The game names a unit's location after the nearest base to
 # this point, so a move that leaves it behind shows the old place.
@@ -202,6 +214,66 @@ class LandUnit(Record):
         if loc != 0 and not is_place(self._save, loc):
             return "not at a base or town"
         return ""
+
+    @property
+    def op_mode_id(self):
+        return self._u8(OP_MODE_OFFSET)
+
+    @property
+    def pursuit(self):
+        return self._u8(PURSUIT_OFFSET) == 1
+
+    @property
+    def pack_days(self):
+        return self._u8(PACK_DAYS_OFFSET)
+
+    @property
+    def op_mode(self):
+        """The operations mode as a label; an unknown code is shown as the number with "?"."""
+        code = self.op_mode_id
+        if code == RESERVE_MODE and self.pursuit:
+            return "Reserve (pursuit)"
+        return OP_MODES.get(code, f"{code}?")
+
+    @property
+    def op_mode_blocker(self):
+        """Why the operations mode cannot be changed, or "" when it can."""
+        if not self.arrived:
+            return "not arrived"
+        if self._u8(EMBARKED_OFFSET) == 1:
+            return "aboard a ship"
+        if self.op_mode_id == STRATEGIC_MODE:
+            return "in Strategic mode"  # leaving it needs an unpack delay, which is not mapped
+        if self.pack_days > 0:
+            return "packing or unpacking"
+        if self.op_mode_id not in OP_MODES:
+            return f"mode {self.op_mode_id} is not known"
+        return ""
+
+    @property
+    def map_hex(self):
+        """(x, y), or None for a unit with no position on the map."""
+        at = self._i16(X_OFFSET), self._i16(Y_OFFSET)
+        return None if self.location_id == 0 and at == (0, 0) else at
+
+    def set_op_mode(self, label):
+        """Set the operations mode to a SETTABLE_MODES label; return True if anything changed.
+
+        Writes only the mode and pursuit bytes. Raises ValueError, writing nothing, if the unit is
+        blocked (see op_mode_blocker), the label is not settable, or it is a Reserve mode and no other
+        friendly land unit is in the hex.
+        """
+        if self.op_mode_blocker:
+            raise ValueError(f"The mode of {self.name} cannot be changed: {self.op_mode_blocker}")
+        code, pursuit = _settable(label)
+        if (self.op_mode_id, self._u8(PURSUIT_OFFSET)) == (code, pursuit):
+            return False
+        if code == RESERVE_MODE and not any(u.id != self.id for u in _units_in_hex(self._save, self)):
+            raise ValueError(f"{self.name} cannot be put in Reserve: no other friendly land unit is in its hex "
+                             "(a unit alone in Reserve reverts to Combat)")
+        self._data[self._offset + OP_MODE_OFFSET] = code
+        self._data[self._offset + PURSUIT_OFFSET] = pursuit
+        return True
 
     @property
     def position(self):
@@ -439,6 +511,41 @@ class LandUnit(Record):
         new = min(MAX_COUNT, old + shortfall)
         struct.pack_into("<h", self._data, self._offset + COUNT_OFFSET + 2 * slot, new)
         return new - old
+
+
+def _settable(label):
+    if label not in SETTABLE_MODES:
+        raise ValueError(f"{label!r} is not a mode that can be set")
+    return SETTABLE_MODES[label]
+
+
+def _units_in_hex(save, unit):
+    """The arrived land units of `unit`'s side in its hex that are not aboard a ship."""
+    if unit.map_hex is None:
+        return []
+    return [u for u in list_land_units(save)
+            if u.map_hex == unit.map_hex and u.side == unit.side and u.arrived and u._u8(EMBARKED_OFFSET) != 1]
+
+
+def set_op_mode_in_hex(save, unit, label):
+    """Set a mode on every arrived land unit of `unit`'s side in its hex, `unit` included.
+
+    Return (changed, skipped): the units changed, and (unit, reason) for the blocked ones; units
+    already in the mode are in neither. Reserve modes are refused (ValueError), as units in reserve
+    need a non-reserve unit to defend the hex.
+    """
+    code, _pursuit = _settable(label)
+    if code == RESERVE_MODE:
+        raise ValueError("Reserve cannot be set for a whole hex: units in reserve need a non-reserve unit to defend")
+    if unit.map_hex is None:
+        raise ValueError(f"{unit.name} has no position on the map")
+    changed, skipped = [], []
+    for u in _units_in_hex(save, unit):
+        if u.op_mode_blocker:
+            skipped.append((u, u.op_mode_blocker))
+        elif u.set_op_mode(label):
+            changed.append(u)
+    return changed, skipped
 
 
 def aviation_support_at(save, loc_id, side):

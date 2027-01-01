@@ -1680,6 +1680,72 @@ class GuiSmokeTests(unittest.TestCase):
         self.root.update()
         self.assertTrue(any(l.startswith("Midway Island (port") for l in app.shiprec_move_box.cget("values")))
 
+    def test_land_unit_operations_mode(self):
+        from unittest import mock
+        import witpae_editor
+        from witpae import landunits
+        app = witpae_editor.EditorApp(self.root)
+        self.assertTrue(app.load(SAVE_015))
+        self.assertTrue(app.unit_mode_button.instate(["disabled"]))
+        groups = {}
+        for u in app.units.values():
+            if not u.op_mode_blocker and u.map_hex is not None:
+                groups.setdefault((u.side, u.map_hex), []).append(u)
+        unit, other = next(g for g in groups.values() if len(g) > 1)[:2]
+        unit._data[unit._offset + landunits.OP_MODE_OFFSET] = 4
+        other._data[other._offset + landunits.OP_MODE_OFFSET] = 1
+        app.refresh_unit_list()
+        app.unit_tree.selection_set(str(unit.id))
+        self.root.update()
+        self.assertEqual(app.unit_tree.set(str(unit.id), "mode"), "Rest/Training")
+        self.assertEqual(app.unit_mode_var.get(), "Rest/Training")
+        self.assertEqual(str(app.unit_mode_box.cget("state")), "readonly")
+        self.assertEqual(app.unit_mode_note.get(), "")
+        app.set_unit_mode()  # unchanged
+        self.assertFalse(app.dirty)
+        app.unit_mode_var.set("Move")
+        app.set_unit_mode()
+        self.root.update()
+        self.assertEqual(unit.op_mode, "Move")
+        self.assertIn(unit.id, app.units_edited)
+        self.assertTrue(app.dirty)
+        self.assertEqual(app.unit_tree.set(str(unit.id), "mode"), "Move")
+        self.assertIn("not yet saved", app.status.get())
+
+        app.unit_mode_var.set("Reserve")
+        with mock.patch.object(witpae_editor.messagebox, "showerror") as err:
+            app.set_hex_mode()
+        self.assertTrue(err.called)
+        app.unit_mode_var.set("Combat")
+        app.set_hex_mode()
+        self.root.update()
+        self.assertEqual((unit.op_mode, other.op_mode), ("Combat", "Combat"))
+        self.assertIn(other.id, app.units_edited)
+        self.assertEqual(app.unit_tree.set(str(other.id), "mode"), "Combat")
+        self.assertIn("to Combat", app.status.get())
+
+        unit._data[unit._offset + landunits.OP_MODE_OFFSET] = 2
+        unit._data[unit._offset + landunits.PACK_DAYS_OFFSET] = 2
+        app.show_unit(unit)
+        self.assertEqual(app.unit_mode_var.get(), "Strategic")
+        self.assertEqual(app.unit_mode_note.get(), "Pack/unpack 2 days")
+        # A blocked unit cannot change itself, but still sets the rest of its hex.
+        self.assertTrue(app.unit_mode_button.instate(["disabled"]))
+        self.assertFalse(app.unit_mode_hex_button.instate(["disabled"]))
+        self.assertEqual(str(app.unit_mode_box.cget("state")), "readonly")
+        unit._data[unit._offset + landunits.PACK_DAYS_OFFSET] = 0
+        app.show_unit(unit)
+        self.assertIn("Strategic", app.unit_mode_note.get())
+        app.unit_mode_var.set("Move")
+        app.set_hex_mode()
+        self.assertEqual((unit.op_mode, other.op_mode), ("Strategic", "Move"))
+        self.assertIn("skipped 1 (in Strategic mode)", app.status.get())
+        unit._data[unit._offset + landunits.EMBARKED_OFFSET] = 1  # aboard a ship: nothing usable
+        app.show_unit(unit)
+        self.assertEqual(str(app.unit_mode_box.cget("state")), "disabled")
+        for button in (app.unit_mode_button, app.unit_mode_hex_button):
+            self.assertTrue(button.instate(["disabled"]))
+
     def test_move_rows_are_not_covered_by_other_widgets(self):
         import witpae_editor
         app = witpae_editor.EditorApp(self.root)
