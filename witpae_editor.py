@@ -119,6 +119,7 @@ UNIT_COLUMNS = [
     ("type", "Type", 50, False, lambda u: u.type),
     ("hq", "HQ", 110, False, lambda u: u.hq_name),
     ("location", "Location", 110, False, lambda u: u.location_name),
+    ("mode", "Mode", 105, False, lambda u: u.op_mode),
     ("exp", "Exp", 45, True, lambda u: u.get("experience")),
     ("morale", "Morale", 55, True, lambda u: u.get("morale")),
     ("fatigue", "Fatigue", 55, True, lambda u: u.get("fatigue")),
@@ -3307,7 +3308,8 @@ class EditorApp:
                                       selectmode="browse", height=8)
         for cid, heading, width, _numeric, _get in UNIT_COLUMNS:
             self.unit_tree.heading(cid, text=heading, command=lambda c=cid: self.sort_units_by(c))
-            self.unit_tree.column(cid, width=width, anchor="w" if cid in ("name", "type", "hq", "location") else "e")
+            text = cid in ("name", "type", "hq", "location", "mode")
+            self.unit_tree.column(cid, width=width, anchor="w" if text else "e")
         self.unit_tree.tag_configure("edited", background="#fff2b3")
         # Red text like the game's unit screen when supplies are below supplies required.
         self.unit_tree.tag_configure("short", foreground="red")
@@ -3352,6 +3354,8 @@ class EditorApp:
         ttk.Button(support_buttons, text="Raise aviation support", command=self.raise_unit_aviation_support).pack(
             side="left")
         row += 1
+        self._build_mode_row(right, row)
+        row += 3
         self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note = self._build_move_row(
             right, row, self.move_unit, typed=True)
         self.unit_leader = self._build_leader(
@@ -3359,6 +3363,39 @@ class EditorApp:
             suited=lambda: self.unit_current is not None and self.units[self.unit_current].type != "HQ")
         # The move row takes three grid rows (box, button, note).
         self.unit_leader.box.grid(row=row + 3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+
+    def _build_mode_row(self, parent, row):
+        """Operations mode box, the two set buttons and a gray note; takes three grid rows."""
+        ttk.Label(parent, text="Operations mode").grid(row=row, column=0, sticky="w", pady=(8, 2))
+        self.unit_mode_var = tk.StringVar()
+        self.unit_mode_box = ttk.Combobox(parent, textvariable=self.unit_mode_var,
+                                          values=list(landunits.SETTABLE_MODES), state="disabled", width=18)
+        self.unit_mode_box.grid(row=row, column=1, sticky="w", padx=(8, 0), pady=(8, 2))
+        buttons = ttk.Frame(parent)
+        buttons.grid(row=row + 1, column=0, columnspan=2, pady=2)
+        self.unit_mode_button = ttk.Button(buttons, text="Set mode", command=self.set_unit_mode)
+        self.unit_mode_button.pack(side="left", padx=(0, 4))
+        self.unit_mode_hex_button = ttk.Button(buttons, text="Set for all in hex", command=self.set_hex_mode)
+        self.unit_mode_hex_button.pack(side="left")
+        self.unit_mode_note = tk.StringVar()
+        ttk.Label(parent, textvariable=self.unit_mode_note, foreground="gray40").grid(
+            row=row + 2, column=0, columnspan=2, sticky="w")
+
+    def _show_mode(self, u):
+        blocker = u.op_mode_blocker if u is not None else ""
+        usable = u is not None and not blocker
+        # The hex button works from any unit standing in a hex, even one that cannot change itself
+        # (e.g. in Strategic): the blocked units are skipped there.
+        hex_usable = (u is not None and u.arrived and u.map_hex is not None
+                      and blocker != "aboard a ship")
+        self.unit_mode_var.set(u.op_mode if u is not None else "")
+        self.unit_mode_box.configure(state="readonly" if usable or hex_usable else "disabled")
+        self.unit_mode_button.state(["!disabled" if usable else "disabled"])
+        self.unit_mode_hex_button.state(["!disabled" if hex_usable else "disabled"])
+        if u is not None and u.pack_days and blocker not in ("not arrived", "aboard a ship"):
+            self.unit_mode_note.set(f"Pack/unpack {u.pack_days} days")
+        else:
+            self.unit_mode_note.set(f"Cannot change: {blocker}" if blocker else "")
 
     def _build_leaders_tab(self):
         tab = self.leaders_tab = ttk.Frame(self.notebook, padding=4)
@@ -5423,6 +5460,7 @@ class EditorApp:
             for var in list(self.unit_vars.values()) + list(self.unit_info.values()):
                 var.set("")
             self._show_move(None, self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note)
+            self._show_mode(None)
             self.show_unit_equipment(None)
             self._show_add_equipment(None)
             self.show_leader(self.unit_leader, None)
@@ -5437,6 +5475,7 @@ class EditorApp:
         self.unit_info_labels["required"].configure(foreground="red" if u.supplies_short else "")
         self.unit_info["support"].set(str(u.support))
         self.unit_info["support_required"].set(str(u.support_required))
+        self._show_mode(u)
         self._show_move(u, self.unit_move_var, self.unit_move_box, self.unit_move_button, self.unit_move_note,
                         typed=True)
         self.show_unit_equipment(u)
@@ -5450,6 +5489,49 @@ class EditorApp:
         dest = self._typed_destination(self.unit_move_var.get(), "base or town")
         if dest is not None:
             self._move(u, dest, self.units_edited, self.refresh_unit_list, self.show_unit)
+
+    def set_unit_mode(self):
+        if self.unit_current is None:
+            return
+        u = self.units[self.unit_current]
+        label = self.unit_mode_var.get()
+        try:
+            changed = u.set_op_mode(label)
+        except ValueError as exc:
+            messagebox.showerror("Cannot set mode", str(exc))
+            return
+        if not changed:
+            self.status.set(f"{u.name} is already in {label}")
+            return
+        self.units_edited.add(u.id)
+        self.dirty = True
+        self._map_data_changed()
+        self.refresh_unit_list()
+        self.show_unit(u)
+        self.status.set(f"Set {u.name} to {label} (not yet saved)")
+
+    def set_hex_mode(self):
+        if self.unit_current is None:
+            return
+        u = self.units[self.unit_current]
+        label = self.unit_mode_var.get()
+        try:
+            changed, skipped = landunits.set_op_mode_in_hex(self.save, u, label)
+        except ValueError as exc:
+            messagebox.showerror("Cannot set mode", str(exc))
+            return
+        if changed:
+            self.units_edited.update(c.id for c in changed)
+            self.dirty = True
+            self._map_data_changed()
+            self.refresh_unit_list()
+            self.show_unit(u)
+        where = u.location_name if u.location_id else "hex {},{}".format(*u.map_hex)
+        text = f"Set {len(changed)} unit{'s' if len(changed) != 1 else ''} at {where} to {label}"
+        reasons = [reason for _unit, reason in skipped]
+        if reasons:
+            text += "; skipped " + ", ".join(f"{reasons.count(r)} ({r})" for r in dict.fromkeys(reasons))
+        self.status.set(text + (" (not yet saved)" if changed else ""))
 
     def _typed_destination(self, text, places):
         """A place id for a place label, an (x, y) tuple for typed coordinates, else None after an error dialog."""
